@@ -100,6 +100,7 @@ class MobileLongPollDaemon:
     def handle_message(self, event: Dict[str, Any]) -> None:
         if event["is_outbox"]:
             return
+        t_entry = time.time()  # handler receipt time, for [TIMING] diagnostics
         peer_id = int(event["peer_id"])
         peer_key = str(peer_id)
         body = (event["text"] or "").strip() or attachment_label(
@@ -131,6 +132,18 @@ class MobileLongPollDaemon:
                 title = "VK: Сообщение"
             snippet = body
 
+        resolve_sec = time.time() - t_entry
+
+        def log_timing(bark_sec: Optional[float] = None, ok: Optional[bool] = None) -> None:
+            # Numbers only: no message text, names, or peer ids in this line.
+            vk_age = t_entry - int(event.get("timestamp") or 0)
+            bark_part = f"bark={bark_sec:.2f}s" if bark_sec is not None else "bark=na"
+            ok_part = f" ok={bool(ok)}" if ok is not None else ""
+            logger.info(
+                "[TIMING] vk_age=%.1fs resolve=%.2fs %s%s",
+                vk_age, resolve_sec, bark_part, ok_part,
+            )
+
         snippet_norm = normalize_text(snippet)
         old = self.seen.get(peer_key) or {}
         old_norm = normalize_text(str(old.get("snippet", "")))
@@ -142,18 +155,23 @@ class MobileLongPollDaemon:
             save_seen_cache(self.seen)
             self.last_push_time[peer_key] = now
             logger.info("[НОВОЕ ЛС] %s -> %s", title, snippet)
-            send_bark_push(self.bark_key, title, snippet, url=push_url)
+            t_bark = time.time()
+            bark_ok = send_bark_push(self.bark_key, title, snippet, url=push_url)
+            log_timing(time.time() - t_bark, bark_ok)
         elif int(old.get("msg_id", -1)) != int(event["message_id"]):
             if now - self.last_push_time.get(peer_key, 0) < 25 and is_minor_edit(old_norm, snippet_norm):
                 self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
                 save_seen_cache(self.seen)
                 logger.info("[ПРАВКА ОПЕЧАТКИ] %s (пуш подавлен)", title)
+                log_timing()
             else:
                 self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
                 save_seen_cache(self.seen)
                 self.last_push_time[peer_key] = now
                 logger.info("[НОВОЕ ЛС] %s -> %s", title, snippet)
-                send_bark_push(self.bark_key, title, snippet, url=push_url)
+                t_bark = time.time()
+            bark_ok = send_bark_push(self.bark_key, title, snippet, url=push_url)
+            log_timing(time.time() - t_bark, bark_ok)
         else:
             self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
             save_seen_cache(self.seen)

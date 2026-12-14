@@ -83,3 +83,36 @@ def test_no_token_leak_in_repr():
 
     api = VkMobileApi(token="vk1.supersecretvalue")
     assert "supersecret" not in repr(api)
+
+
+def test_timing_log_has_numbers_but_no_message_text(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    import mobile_longpoll_client.config as cfg_mod
+    import mobile_longpoll_client.notifier_daemon as daemon_mod
+
+    monkeypatch.setattr(cfg_mod, "CACHE_FILE", tmp_path / "seen_cache.json")
+    monkeypatch.setattr(daemon_mod, "send_bark_push", lambda *a, **k: True)
+
+    daemon = daemon_mod.MobileLongPollDaemon.__new__(daemon_mod.MobileLongPollDaemon)
+    daemon.bark_key = "fake-key"
+    daemon.proxy = None
+    daemon.api = None
+    daemon.seen = {}
+    daemon.last_typing_time = {}
+    daemon.last_push_time = {}
+    daemon.is_running = True
+
+    event = parse_message_update(
+        [4, 999, 0, 555, int(time.time()) - 3, "секретный текст сообщения", {}, {}]
+    )
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+
+    timing_lines = [ln for ln in caplog.text.splitlines() if "[TIMING]" in ln]
+    assert len(timing_lines) == 1
+    line = timing_lines[0]
+    assert "vk_age=" in line and "resolve=" in line and "bark=" in line and "ok=True" in line
+    assert "секретный" not in line
