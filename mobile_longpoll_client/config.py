@@ -1,0 +1,135 @@
+"""
+Configuration for the VK Mobile (app-token) LongPoll client.
+
+Token sources, in priority order:
+1. Environment variable ``VK_APP_TOKEN`` (or ``VK_ACCESS_TOKEN``).
+2. ``.env`` keys ``VK_APP_TOKEN`` / ``VK_ACCESS_TOKEN``.
+3. Official-app ``account.json`` (``accessToken.S``), path from
+   ``VK_ACCOUNT_JSON`` or the default research-lab location.
+
+The token value is never logged anywhere in this package.
+"""
+
+import json
+import os
+from pathlib import Path
+from typing import Optional
+
+MODULE_DIR = Path(__file__).resolve().parent
+BASE_DIR = MODULE_DIR.parent
+
+CACHE_FILE = MODULE_DIR / "seen_cache.json"
+DEFAULT_ACCOUNT_JSON = (
+    BASE_DIR / "research" / "android-vk" / "work" / "private-pull" / "account.json"
+)
+
+VK_API_VERSION = "5.131"
+LP_VERSION = 2
+LONGPOLL_VERSION = 2
+POLL_WAIT_SEC = 25
+POLL_MODE = 2
+REQUEST_TIMEOUT_SEC = 95
+
+# Reuse project-wide knobs from the web longpoll client when available.
+try:
+    from longpoll_client.config import (  # noqa: E402
+        EDIT_SIMILARITY_THRESHOLD,
+        EDIT_SUPPRESSION_WINDOW_SEC,
+        TYPING_COOLDOWN_SEC,
+        get_bark_key,
+        get_proxy_url,
+        read_env_dict,
+    )
+except Exception:  # standalone fallback: read BASE_DIR/.env directly
+    EDIT_SIMILARITY_THRESHOLD = 0.80
+    EDIT_SUPPRESSION_WINDOW_SEC = 25
+    TYPING_COOLDOWN_SEC = 180
+
+    def read_env_dict() -> dict:
+        values: dict = {}
+        env_file = BASE_DIR / ".env"
+        if env_file.is_file():
+            try:
+                for line in env_file.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    values[k.strip()] = v.strip().strip("'\"")
+            except Exception:
+                pass
+        return values
+
+    def get_bark_key() -> str:
+        key = os.getenv("BARK_KEY", "").strip()
+        return key or read_env_dict().get("BARK_KEY", "").strip()
+
+    def get_proxy_url() -> Optional[str]:
+        proxy = os.getenv("VK_PROXY", "").strip() or read_env_dict().get("VK_PROXY", "").strip()
+        return proxy or None
+
+
+def _token_from_account_json(path: Path) -> Optional[str]:
+    """Extract ``accessToken`` from an official-app account.json payload.
+
+    Supported shapes: ``{"accessToken": {"S": "<token>"}}`` (VK app prefs
+    serializer) and plain ``{"accessToken": "<token>"}``.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get("accessToken")
+    if isinstance(value, dict):
+        value = value.get("S")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def get_account_json_path() -> Path:
+    env_path = os.getenv("VK_ACCOUNT_JSON", "").strip()
+    if not env_path:
+        env_path = read_env_dict().get("VK_ACCOUNT_JSON", "").strip()
+    if env_path:
+        path = Path(env_path).expanduser()
+        return path if path.is_absolute() else BASE_DIR / path
+    return DEFAULT_ACCOUNT_JSON
+
+
+def get_app_token() -> Optional[str]:
+    """Resolve the official-app access token from env/.env/account.json."""
+    for var in ("VK_APP_TOKEN", "VK_ACCESS_TOKEN"):
+        token = os.getenv(var, "").strip()
+        if token:
+            return token
+    env = read_env_dict()
+    for var in ("VK_APP_TOKEN", "VK_ACCESS_TOKEN"):
+        token = str(env.get(var, "")).strip()
+        if token:
+            return token
+    return _token_from_account_json(get_account_json_path())
+
+
+def load_seen_cache() -> dict:
+    """Load per-peer dedup state: {peer_id: {"msg_id": int, "snippet": str}}."""
+    if CACHE_FILE.is_file():
+        try:
+            data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_seen_cache(cache: dict) -> bool:
+    try:
+        CACHE_FILE.write_text(
+            json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return True
+    except Exception:
+        return False

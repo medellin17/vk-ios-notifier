@@ -1,0 +1,174 @@
+"""
+Minimal VK API + LongPoll transport for the official-app token.
+
+Only the calls the notifier needs are implemented:
+``utils.getServerTime`` (health check), ``messages.getLongPollServer``
+and the ``a_check`` longpoll itself, plus name resolution helpers.
+The access token is never logged.
+"""
+
+import json
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, Iterable, Optional
+
+from .config import (
+    LP_VERSION,
+    POLL_MODE,
+    POLL_WAIT_SEC,
+    REQUEST_TIMEOUT_SEC,
+    VK_API_VERSION,
+)
+
+
+class VKError(Exception):
+    """VK API error payload (error_code / error_msg)."""
+
+    def __init__(self, code: int, msg: str):
+        super().__init__(f"VK error {code}: {msg}")
+        self.code = code
+        self.msg = msg
+
+
+class VKAuthError(VKError):
+    pass
+
+
+def build_poll_params(key: str, ts: Any, wait: int = POLL_WAIT_SEC,
+                      mode: int = POLL_MODE, version: int = LP_VERSION) -> Dict[str, str]:
+    """Query params for one a_check iteration (no token involved)."""
+    return {
+        "act": "a_check",
+        "key": key,
+        "ts": str(ts),
+        "wait": str(wait),
+        "mode": str(mode),
+        "version": str(version),
+    }
+
+
+def _host_of(server: str) -> str:
+    value = server or ""
+    for scheme in ("https://", "http://"):
+        if value.startswith(scheme):
+            value = value[len(scheme):]
+            break
+    return value.split("/")[0].split("?")[0]
+
+
+class VkMobileApi:
+    def __init__(self, token: str, proxy: Optional[str] = None, timeout: int = 30):
+        self._token = token
+        self.timeout = timeout
+        self._opener = self._build_opener(proxy)
+        self._users_cache: Dict[int, str] = {}
+        self._chats_cache: Dict[int, str] = {}
+
+    @staticmethod
+    def _build_opener(proxy: Optional[str]):
+        if proxy:
+            handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            return urllib.request.build_opener(handler)
+        return urllib.request.build_opener()
+
+    def __repr__(self) -> str:  # never leak the token
+        return f"VkMobileApi(token=***, proxy={'set' if self._opener else 'none'})"
+
+    def update_token(self, token: str) -> None:
+        self._token = token
+
+    def _get_json(self, url: str, timeout: int) -> Dict[str, Any]:
+        req = urllib.request.Request(
+            url, headers={"Accept": "application/json", "User-Agent": "vk-notifier/1.0"}
+        )
+        with self._opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def call(self, method: str, params: Optional[Dict[str, Any]] = None,
+             timeout: Optional[int] = None) -> Any:
+        query = dict(params or {})
+        query["access_token"] = self._token
+        query.setdefault("v", VK_API_VERSION)
+        url = "https://api.vk.ru/method/" + method + "?" + urllib.parse.urlencode(query)
+        data = self._get_json(url, timeout or self.timeout)
+        if isinstance(data, dict) and "error" in data:
+            err = data["error"]
+            code = int(err.get("error_code", 0))
+            msg = str(err.get("error_msg", ""))
+            if code == 5:
+                raise VKAuthError(code, msg)
+            raise VKError(code, msg)
+        return data.get("response") if isinstance(data, dict) else data
+
+    def check_token(self) -> bool:
+        try:
+            self.call("utils.getServerTime")
+            return True
+        except Exception:
+            return False
+
+    def get_long_poll_server(self) -> Dict[str, Any]:
+        """Return {server, key, ts, pts} for the a_check loop."""
+        resp = self.call(
+            "messages.getLongPollServer",
+            {"need_pts": 1, "lp_version": LP_VERSION},
+        )
+        if not isinstance(resp, dict) or "server" not in resp or "key" not in resp:
+            raise VKError(0, "getLongPollServer returned no server/key")
+        return resp
+
+    @staticmethod
+    def poll_url(server: str, key: str, ts: Any, wait: int = POLL_WAIT_SEC,
+                 mode: int = POLL_MODE, version: int = LP_VERSION) -> str:
+        base = server if server.startswith("http") else "https://" + server
+        return base + "?" + urllib.parse.urlencode(
+            build_poll_params(key, ts, wait=wait, mode=mode, version=version)
+        )
+
+    def poll_once(self, server: str, key: str, ts: Any,
+                  wait: int = POLL_WAIT_SEC, timeout: int = REQUEST_TIMEOUT_SEC) -> Dict[str, Any]:
+        """One a_check iteration. Returns the raw payload dict (ts/updates/failed)."""
+        url = self.poll_url(server, key, ts, wait=wait)
+        return self._get_json(url, timeout)
+
+    # -- name resolution with caching -------------------------------------
+
+    def resolve_users(self, user_ids: Iterable[int]) -> Dict[int, str]:
+        wanted = [int(u) for u in user_ids if int(u) not in self._users_cache]
+        if wanted:
+            try:
+                resp = self.call(
+                    "users.get",
+                    {"user_ids": ",".join(str(u) for u in wanted), "fields": "first_name"},
+                )
+                for item in resp or []:
+                    uid = int(item.get("id", 0))
+                    name = " ".join(
+                        p for p in (item.get("first_name", ""), item.get("last_name", "")) if p
+                    ).strip()
+                    if uid:
+                        self._users_cache[uid] = name or f"id{uid}"
+            except Exception:
+                pass
+        return {int(u): self._users_cache.get(int(u), f"id{int(u)}") for u in user_ids}
+
+    def resolve_conversation_title(self, peer_id: int) -> str:
+        if peer_id in self._chats_cache:
+            return self._chats_cache[peer_id]
+        title = f"Чат {peer_id}"
+        try:
+            resp = self.call(
+                "messages.getConversationById", {"peer_id": peer_id, "extended": 0}
+            )
+            chat = (resp or {}).get("chat_settings") or {}
+            if chat.get("title"):
+                title = str(chat["title"])
+        except Exception:
+            pass
+        self._chats_cache[peer_id] = title
+        return title
+
+
+def server_host(server: str) -> str:
+    """Public helper for logging: host part of a longpoll server value only."""
+    return _host_of(server)

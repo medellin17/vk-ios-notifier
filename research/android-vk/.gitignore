@@ -1,0 +1,10 @@
+downloads/
+tools/
+work/
+android-sdk/
+avd-home/
+*.xapk
+*.apks
+*.apk
+*.jar
+*.zip

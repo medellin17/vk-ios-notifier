@@ -1,0 +1,99 @@
+"""Parsing helpers for mobile (v2) longpoll updates.
+
+Update shapes (classic VK LongPoll, lp_version=2):
+- ``[4, msg_id, flags, peer_id, timestamp, text, extra_data, attachments]`` — new message
+- ``[61, user_id, flags]`` — typing in a private chat
+- ``[62, user_id, chat_id]`` — typing in a group chat (63/64 are emoji variants)
+"""
+
+import re
+from difflib import SequenceMatcher
+from typing import Any, Dict, Optional
+
+try:
+    from .config import EDIT_SIMILARITY_THRESHOLD, EDIT_SUPPRESSION_WINDOW_SEC
+except Exception:  # pragma: no cover
+    EDIT_SIMILARITY_THRESHOLD = 0.80
+    EDIT_SUPPRESSION_WINDOW_SEC = 25
+
+
+def parse_message_update(update: list) -> Optional[Dict[str, Any]]:
+    if not isinstance(update, list) or len(update) < 6 or update[0] != 4:
+        return None
+    extra_data = update[6] if len(update) > 6 and isinstance(update[6], dict) else {}
+    attachments = update[7] if len(update) > 7 and isinstance(update[7], (dict, list)) else {}
+    flags = int(update[2])
+    return {
+        "message_id": int(update[1]),
+        "flags": flags,
+        "is_outbox": bool(flags & 2),  # FLAGS_OUTBOX
+        "peer_id": int(update[3]),
+        "timestamp": int(update[4]),
+        "text": str(update[5] or ""),
+        "extra_data": extra_data,
+        "attachments": attachments,
+    }
+
+
+def parse_typing_update(update: list) -> Optional[Dict[str, Any]]:
+    if not isinstance(update, list) or len(update) < 2:
+        return None
+    code = int(update[0])
+    if code in (61, 63) and len(update) >= 2:  # private typing / emoji typing
+        user_id = int(update[1])
+        return {"peer_id": user_id, "user_id": user_id, "is_chat": False}
+    if code in (62, 64) and len(update) >= 3:  # group typing / emoji typing
+        user_id = int(update[1])
+        chat_id = int(update[2])
+        return {"peer_id": 2000000000 + chat_id, "user_id": user_id, "is_chat": True}
+    return None
+
+
+_ATTACHMENT_LABELS = {
+    "photo": "[Фотография]",
+    "sticker": "[Стикер]",
+    "doc": "[Файл]",
+    "audiomsg": "[Голосовое сообщение]",
+    "audio_message": "[Голосовое сообщение]",
+    "video": "[Видеозапись]",
+    "audio": "[Аудиозапись]",
+    "wall": "[Запись на встрече]",
+    "link": "[Ссылка]",
+    "gift": "[Подарок]",
+    "market": "[Товар]",
+}
+
+
+def attachment_label(extra_data: Dict[str, Any], attachments: Any) -> str:
+    kind = ""
+    if isinstance(extra_data, dict):
+        kind = str(extra_data.get("attach1_type") or "")
+    if not kind and isinstance(attachments, dict):
+        kind = str(attachments.get("attach1_type") or attachments.get("type") or "")
+    return _ATTACHMENT_LABELS.get(kind.lower(), "[Вложение]")
+
+
+def normalize_text(text: str) -> str:
+    clean = re.sub(r"\s+", " ", (text or "").replace("\u00a0", " ")).strip()
+    return re.sub(
+        r"\[(Файл|Фотография|Стикер|Голосовое сообщение|Видеозапись|Аудиозапись|Запись на стене|Вложение[^\]]*)\]",
+        r"\1",
+        clean,
+        flags=re.IGNORECASE,
+    )
+
+
+def is_minor_edit(old_text: str, new_text: str) -> bool:
+    if not old_text or not new_text or old_text == new_text:
+        return False
+    return SequenceMatcher(None, old_text, new_text).ratio() >= EDIT_SIMILARITY_THRESHOLD
+
+
+__all__ = [
+    "EDIT_SUPPRESSION_WINDOW_SEC",
+    "attachment_label",
+    "is_minor_edit",
+    "normalize_text",
+    "parse_message_update",
+    "parse_typing_update",
+]

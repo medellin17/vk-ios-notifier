@@ -1,0 +1,23 @@
+[Unit]
+Description=VK Mobile LongPoll Notifier (Bark, app token)
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+# Replace /root/vk-ios-notifier with the actual directory where this repo is cloned
+WorkingDirectory=/root/vk-ios-notifier
+Environment=PYTHONUNBUFFERED=1
+# Mobile-token client (stdlib only, no browser/emulator at runtime).
+# Requires BARK_KEY and VK_APP_TOKEN (or VK_ACCOUNT_JSON) in ./.env — never commit .env.
+ExecStart=/usr/bin/python3 -m mobile_longpoll_client.notifier_daemon
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=5
+KillMode=mixed
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

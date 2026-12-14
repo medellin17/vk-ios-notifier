@@ -1,0 +1,303 @@
+"""
+Mobile-token VK LongPoll notifier daemon (no browser, no emulator at runtime).
+
+Flow: official-app token -> messages.getLongPollServer -> a_check loop
+(lp_version=2) -> Bark pushes. Token values are never logged.
+"""
+
+import argparse
+import json
+import logging
+import os
+import time
+import urllib.request
+from typing import Any, Dict, Optional
+
+from .client import VkMobileApi, VKError, VKAuthError, server_host
+from .config import (
+    POLL_WAIT_SEC,
+    get_app_token,
+    get_bark_key,
+    get_proxy_url,
+    load_seen_cache,
+    save_seen_cache,
+)
+from .parsing import (
+    attachment_label,
+    is_minor_edit,
+    normalize_text,
+    parse_message_update,
+    parse_typing_update,
+)
+
+try:
+    from .config import TYPING_COOLDOWN_SEC
+except Exception:  # pragma: no cover
+    TYPING_COOLDOWN_SEC = 180
+
+ENABLE_TYPING_NOTIFICATIONS = False  # mirrors longpoll_client default
+
+logger = logging.getLogger("vk_mobile_longpoll.daemon")
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
+
+
+def _bark_base_url() -> str:
+    url = os.getenv("BARK_SERVER", "").strip()
+    return url.rstrip("/") if url else "https://api.day.app"
+
+
+def send_bark_push(bark_key: str, title: str, body: str, url: str = "https://vk.ru/im") -> bool:
+    if not bark_key:
+        logger.warning("BARK_KEY не задан, пуш пропущен.")
+        return False
+    payload = {
+        "title": title,
+        "body": body or "[Новое сообщение ВКонтакте]",
+        "group": "VK",
+        "icon": "https://vk.com/images/svg_icons/ic_head_logo.svg",
+        "url": url,
+        "sound": "calypso",
+        "level": "timeSensitive",
+    }
+    req = urllib.request.Request(
+        f"{_bark_base_url()}/{bark_key}/",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if resp.status == 200:
+                logger.info("Bark Push отправлен: %s | %s", title, body)
+                return True
+            logger.warning("Ошибка ответа Bark API: HTTP %s", resp.status)
+    except Exception as e:  # logging the exception type only, no secrets inside
+        logger.error("Сбой отправки Bark Push: %s", type(e).__name__)
+    return False
+
+
+class MobileLongPollDaemon:
+    def __init__(self):
+        self.bark_key = get_bark_key()
+        self.proxy = get_proxy_url()
+        self.api: Optional[VkMobileApi] = None
+        self.seen: Dict[str, Dict[str, Any]] = load_seen_cache()
+        self.last_typing_time: Dict[str, float] = {}
+        self.last_push_time: Dict[str, float] = {}
+        self.is_running = True
+
+    def _reload_token(self) -> bool:
+        token = get_app_token()
+        if not token:
+            logger.error("Токен официального приложения не найден (VK_APP_TOKEN / account.json).")
+            return False
+        if self.api is None:
+            self.api = VkMobileApi(token=token, proxy=self.proxy)
+        else:
+            self.api.update_token(token)
+        return True
+
+    def handle_message(self, event: Dict[str, Any]) -> None:
+        if event["is_outbox"]:
+            return
+        peer_id = int(event["peer_id"])
+        peer_key = str(peer_id)
+        body = (event["text"] or "").strip() or attachment_label(
+            event["extra_data"], event["attachments"]
+        )
+        if not body:
+            return
+
+        is_chat = peer_id > 2000000000
+        author_name = "Собеседник"
+        if is_chat:
+            title_peer = self.api.resolve_conversation_title(peer_id) if self.api else f"Чат {peer_id}"
+            from_raw = event["extra_data"].get("from")
+            if from_raw:
+                try:
+                    uid = int(from_raw)
+                    author_name = self.api.resolve_users([uid]).get(uid, f"id{uid}") if self.api else f"id{uid}"
+                except Exception:
+                    author_name = f"id{from_raw}"
+            title = f"VK: {title_peer}"
+            snippet = f"{author_name}: {body}"
+        else:
+            if peer_id > 0 and self.api:
+                author_name = self.api.resolve_users([peer_id]).get(peer_id, f"id{peer_id}")
+                title = f"VK: {author_name}"
+            elif peer_id < 0:
+                title = f"VK: Сообщество {-peer_id}"
+            else:
+                title = "VK: Сообщение"
+            snippet = body
+
+        snippet_norm = normalize_text(snippet)
+        old = self.seen.get(peer_key) or {}
+        old_norm = normalize_text(str(old.get("snippet", "")))
+        now = time.time()
+        push_url = f"https://vk.ru/im?sel={peer_id}"
+
+        if peer_key not in self.seen:
+            self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
+            save_seen_cache(self.seen)
+            self.last_push_time[peer_key] = now
+            logger.info("[НОВОЕ ЛС] %s -> %s", title, snippet)
+            send_bark_push(self.bark_key, title, snippet, url=push_url)
+        elif int(old.get("msg_id", -1)) != int(event["message_id"]):
+            if now - self.last_push_time.get(peer_key, 0) < 25 and is_minor_edit(old_norm, snippet_norm):
+                self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
+                save_seen_cache(self.seen)
+                logger.info("[ПРАВКА ОПЕЧАТКИ] %s (пуш подавлен)", title)
+            else:
+                self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
+                save_seen_cache(self.seen)
+                self.last_push_time[peer_key] = now
+                logger.info("[НОВОЕ ЛС] %s -> %s", title, snippet)
+                send_bark_push(self.bark_key, title, snippet, url=push_url)
+        else:
+            self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
+            save_seen_cache(self.seen)
+
+    def handle_typing(self, event: Dict[str, Any]) -> None:
+        if not ENABLE_TYPING_NOTIFICATIONS:
+            return
+        peer_key = str(event["peer_id"])
+        now = time.time()
+        if now - self.last_typing_time.get(peer_key, 0) < TYPING_COOLDOWN_SEC:
+            return
+        self.last_typing_time[peer_key] = now
+        uid = int(event["user_id"])
+        name = self.api.resolve_users([uid]).get(uid, f"id{uid}") if self.api else f"id{uid}"
+        if event["is_chat"]:
+            title = f"VK: {self.api.resolve_conversation_title(event['peer_id']) if self.api else 'Чат'}"
+            text = f"{name} печатает..."
+        else:
+            title, text = f"VK: {name}", "печатает..."
+        logger.info("[ПЕЧАТАЕТ] %s: %s", title, text)
+        send_bark_push(self.bark_key, title, text, url=f"https://vk.ru/im?sel={event['peer_id']}")
+
+    def dispatch_updates(self, updates: list) -> None:
+        for update in updates or []:
+            if not isinstance(update, list) or not update:
+                continue
+            code = int(update[0])
+            if code == 4:
+                event = parse_message_update(update)
+                if event:
+                    self.handle_message(event)
+            elif code in (61, 62, 63, 64):
+                event = parse_typing_update(update)
+                if event:
+                    self.handle_typing(event)
+
+    def run_loop(self) -> None:
+        if not self.bark_key:
+            logger.error("BARK_KEY не найден в конфигурации! Задайте его в .env")
+            raise SystemExit(1)
+        if not self._reload_token() or not self.api.check_token():
+            logger.error("Токен официального приложения недействителен.")
+            raise SystemExit(1)
+
+        server_info: Optional[Dict[str, Any]] = None
+        while self.is_running:
+            try:
+                if server_info is None:
+                    logger.info("Запрос сервера LongPoll (messages.getLongPollServer)...")
+                    server_info = self.api.get_long_poll_server()
+                    logger.info(
+                        "LongPoll сервер подключен: %s (key len=%d)",
+                        server_host(str(server_info.get("server", ""))),
+                        len(str(server_info.get("key", ""))),
+                    )
+                server = str(server_info["server"])
+                key = str(server_info["key"])
+                ts = server_info["ts"]
+
+                while self.is_running:
+                    data = self.api.poll_once(server, key, ts, wait=POLL_WAIT_SEC)
+                    failed = data.get("failed")
+                    if failed is None:
+                        if "ts" in data:
+                            ts = data["ts"]
+                            server_info["ts"] = ts
+                        self.dispatch_updates(data.get("updates", []))
+                        continue
+                    if failed == 1:  # stale ts -> adopt the one from the response
+                        if "ts" in data:
+                            ts = data["ts"]
+                            server_info["ts"] = ts
+                        continue
+                    if failed in (2, 3):  # key expired / info lost -> fresh credentials
+                        logger.info("LongPoll failed=%s: обновление кредов...", failed)
+                        server_info = None
+                        break
+                    if failed == 4:
+                        logger.error("Версия протокола LongPoll устарела (failed: 4)")
+                        time.sleep(5)
+                        server_info = None
+                        break
+                    time.sleep(1)
+            except VKAuthError as e:
+                logger.warning("Токен отклонён (%s). Перечитываю токен из источника...", e.code)
+                self._reload_token()
+                server_info = None
+                time.sleep(5)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                logger.error("Исключение в цикле LongPoll: %s. Переподключение через 5 сек...", type(e).__name__)
+                server_info = None
+                time.sleep(5)
+
+
+def _check() -> int:
+    token = get_app_token()
+    if not token:
+        print("check: token not found (VK_APP_TOKEN / VK_ACCOUNT_JSON)")
+        return 1
+    print(f"check: token present len={len(token)} kind={token[:4]}")
+    api = VkMobileApi(token=token, proxy=get_proxy_url())
+    print(f"check: utils.getServerTime ok={api.check_token()}")
+    info = api.get_long_poll_server()
+    print(
+        "check: getLongPollServer host=%s key_len=%d ts_present=%s pts_present=%s"
+        % (server_host(str(info.get("server", ""))), len(str(info.get("key", ""))),
+           "ts" in info, "pts" in info)
+    )
+    return 0
+
+
+def _once() -> int:
+    token = get_app_token()
+    if not token:
+        print("once: token not found")
+        return 1
+    api = VkMobileApi(token=token, proxy=get_proxy_url())
+    info = api.get_long_poll_server()
+    data = api.poll_once(str(info["server"]), str(info["key"]), info["ts"], wait=POLL_WAIT_SEC)
+    updates = data.get("updates", []) or []
+    types = [u[0] for u in updates if isinstance(u, list) and u]
+    print(f"once: failed={data.get('failed')} ts_present={'ts' in data} updates={len(updates)} types={types}")
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="VK mobile-token LongPoll notifier")
+    parser.add_argument("--check", action="store_true", help="one-shot token/server check")
+    parser.add_argument("--once", action="store_true", help="one a_check iteration, types only")
+    args = parser.parse_args()
+    if args.check:
+        raise SystemExit(_check())
+    if args.once:
+        raise SystemExit(_once())
+    daemon = MobileLongPollDaemon()
+    try:
+        daemon.run_loop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        save_seen_cache(daemon.seen)
+
+
+if __name__ == "__main__":
+    main()
