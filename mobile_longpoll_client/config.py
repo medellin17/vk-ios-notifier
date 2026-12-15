@@ -29,6 +29,10 @@ LONGPOLL_VERSION = 2
 POLL_WAIT_SEC = 25
 POLL_MODE = 2
 REQUEST_TIMEOUT_SEC = 95
+# Proactive LongPoll credential refresh interval. Keys normally live ~60 min
+# (hourly failed=2/3), but late delivery batches were observed 44-52 min into
+# key life; refreshing every 10 min tests that hypothesis.
+CREDENTIAL_REFRESH_SEC = 600
 
 # Reuse project-wide knobs from the web longpoll client when available.
 try:

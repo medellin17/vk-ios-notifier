@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 
 from .client import VkMobileApi, VKError, VKAuthError, server_host
 from .config import (
+    CREDENTIAL_REFRESH_SEC,
     POLL_WAIT_SEC,
     get_app_token,
     get_bark_key,
@@ -74,6 +75,22 @@ def send_bark_push(bark_key: str, title: str, body: str, url: str = "https://vk.
     except Exception as e:  # logging the exception type only, no secrets inside
         logger.error("Сбой отправки Bark Push: %s", type(e).__name__)
     return False
+
+
+def oldest_message_age(updates: list, receipt_time: float) -> Optional[float]:
+    """Age (sec) of the oldest type-4 message in a poll batch at receipt.
+
+    Numbers/shapes only — used for the [POLL] diagnostic line to tell VK-side
+    batch holding (batch arrives already old) from local queueing.
+    """
+    ages = []
+    for update in updates or []:
+        if isinstance(update, list) and len(update) > 4 and update[0] == 4:
+            try:
+                ages.append(receipt_time - int(update[4]))
+            except Exception:
+                continue
+    return max(ages) if ages else None
 
 
 class MobileLongPollDaemon:
@@ -237,11 +254,13 @@ class MobileLongPollDaemon:
             raise SystemExit(1)
 
         server_info: Optional[Dict[str, Any]] = None
+        creds_at = 0.0
         while self.is_running:
             try:
                 if server_info is None:
                     logger.info("Запрос сервера LongPoll (messages.getLongPollServer)...")
                     server_info = self.api.get_long_poll_server()
+                    creds_at = time.time()
                     logger.info(
                         "LongPoll сервер подключен: %s (key len=%d)",
                         server_host(str(server_info.get("server", ""))),
@@ -252,13 +271,36 @@ class MobileLongPollDaemon:
                 ts = server_info["ts"]
 
                 while self.is_running:
+                    if time.time() - creds_at >= CREDENTIAL_REFRESH_SEC:
+                        logger.info(
+                            "[LONGPOLL] обновление кредов по таймеру (%d мин)",
+                            CREDENTIAL_REFRESH_SEC // 60,
+                        )
+                        server_info = None
+                        break
+                    poll_start = time.time()
                     data = self.api.poll_once(server, key, ts, wait=POLL_WAIT_SEC)
+                    receipt = time.time()
+                    batch_updates = data.get("updates", []) or []
+                    oldest = oldest_message_age(batch_updates, receipt)
+                    type_codes = [
+                        str(u[0]) for u in batch_updates[:20] if isinstance(u, list) and u
+                    ]
+                    logger.info(
+                        "[POLL] dt=%.1fs key_age=%ds failed=%s updates=%d types=%s oldest=%s",
+                        receipt - poll_start,
+                        int(receipt - creds_at),
+                        data.get("failed"),
+                        len(batch_updates),
+                        ",".join(type_codes) or "-",
+                        f"{oldest:.1f}s" if oldest is not None else "na",
+                    )
                     failed = data.get("failed")
                     if failed is None:
                         if "ts" in data:
                             ts = data["ts"]
                             server_info["ts"] = ts
-                        self.dispatch_updates(data.get("updates", []))
+                        self.dispatch_updates(batch_updates)
                         continue
                     if failed == 1:  # stale ts -> adopt the one from the response
                         if "ts" in data:

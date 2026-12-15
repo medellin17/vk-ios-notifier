@@ -218,6 +218,20 @@ def test_already_read_message_suppresses_push(tmp_path, monkeypatch, caplog):
     assert "[TIMING]" in caplog.text and "rchk=1" in caplog.text
 
 
+def test_oldest_message_age_picks_oldest_type4():
+    from mobile_longpoll_client.notifier_daemon import oldest_message_age
+
+    batch = [
+        [61, 42, 0],
+        [4, 1, 0, 555, 1000, "a", {}, {}],
+        [80, 555, 0],
+        [4, 2, 0, 555, 1010, "b", {}, {}],
+    ]
+    assert oldest_message_age(batch, receipt_time=1030.0) == 30.0
+    assert oldest_message_age([[61, 42, 0]], receipt_time=1030.0) is None
+    assert oldest_message_age([], receipt_time=1030.0) is None
+
+
 def test_unread_message_still_pushes(tmp_path, monkeypatch, caplog):
     import logging
     import time
