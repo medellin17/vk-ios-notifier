@@ -137,6 +137,7 @@ class MobileLongPollDaemon:
             snippet = body
 
         resolve_sec = time.time() - t_entry
+        read_state = "-"  # "-" unknown, "0" checked still unread, "1" already read
 
         def log_timing(bark_sec: Optional[float] = None, ok: Optional[bool] = None) -> None:
             # Numbers only: no message text, names, or peer ids in this line.
@@ -144,9 +145,20 @@ class MobileLongPollDaemon:
             bark_part = f"bark={bark_sec:.2f}s" if bark_sec is not None else "bark=na"
             ok_part = f" ok={bool(ok)}" if ok is not None else ""
             logger.info(
-                "[TIMING] vk_age=%.1fs resolve=%.2fs %s%s",
-                vk_age, resolve_sec, bark_part, ok_part,
+                "[TIMING] vk_age=%.1fs resolve=%.2fs %s%s rchk=%s",
+                vk_age, resolve_sec, bark_part, ok_part, read_state,
             )
+
+        def message_already_read() -> bool:
+            # Suppress pushes for messages the user already read in another
+            # client by the time we process the event (longpoll delivery can
+            # lag). Fail open: unknown watermark -> push as before.
+            nonlocal read_state
+            if read_state == "-":
+                wm = self.api.incoming_read_watermark(peer_id) if self.api else None
+                if wm is not None:
+                    read_state = "1" if int(event["message_id"]) <= wm else "0"
+            return read_state == "1"
 
         snippet_norm = normalize_text(snippet)
         old = self.seen.get(peer_key) or {}
@@ -158,10 +170,14 @@ class MobileLongPollDaemon:
             self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
             save_seen_cache(self.seen)
             self.last_push_time[peer_key] = now
-            logger.info("[НОВОЕ ЛС] %s -> %s", title, snippet)
-            t_bark = time.time()
-            bark_ok = send_bark_push(self.bark_key, title, snippet, url=push_url)
-            log_timing(time.time() - t_bark, bark_ok)
+            if message_already_read():
+                logger.info("[ПРОЧИТАНО] %s (пуш подавлен: уже прочитано)", title)
+                log_timing()
+            else:
+                logger.info("[НОВОЕ ЛС] %s -> %s", title, snippet)
+                t_bark = time.time()
+                bark_ok = send_bark_push(self.bark_key, title, snippet, url=push_url)
+                log_timing(time.time() - t_bark, bark_ok)
         elif int(old.get("msg_id", -1)) != int(event["message_id"]):
             if now - self.last_push_time.get(peer_key, 0) < 25 and is_minor_edit(old_norm, snippet_norm):
                 self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}

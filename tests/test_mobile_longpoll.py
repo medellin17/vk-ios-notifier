@@ -154,3 +154,80 @@ def test_resolve_chat_title_failure_not_cached():
     api.call = ok_call
     # fallback was not cached, so the retry succeeds
     assert api.resolve_conversation_title(2000000009) == "Позже нашлась"
+
+
+def test_incoming_read_watermark_parsing_and_failopen():
+    from mobile_longpoll_client.client import VKError, VkMobileApi
+
+    api = VkMobileApi(token="vk1.fake")
+    api.call = lambda method, params=None, timeout=None: {"items": [{"in_read": 815424}]}
+    assert api.incoming_read_watermark(555) == 815424
+
+    def failing_call(method, params=None, timeout=None):
+        raise VKError(9, "flood")
+
+    api.call = failing_call
+    assert api.incoming_read_watermark(555) is None
+
+
+def _daemon_with_fake_api(tmp_path, monkeypatch, watermark, sent):
+    import mobile_longpoll_client.config as cfg_mod
+    import mobile_longpoll_client.notifier_daemon as daemon_mod
+
+    monkeypatch.setattr(cfg_mod, "CACHE_FILE", tmp_path / "seen_cache.json")
+
+    def fake_send(*a, **k):
+        sent.append(a)
+        return True
+
+    monkeypatch.setattr(daemon_mod, "send_bark_push", fake_send)
+
+    class FakeApi:
+        def resolve_users(self, ids):
+            return {i: "Тестовый Собеседник" for i in ids}
+
+        def resolve_conversation_title(self, pid):
+            return "Тестовая Беседа"
+
+        def incoming_read_watermark(self, pid):
+            return watermark
+
+    daemon = daemon_mod.MobileLongPollDaemon.__new__(daemon_mod.MobileLongPollDaemon)
+    daemon.bark_key = "fake-key"
+    daemon.proxy = None
+    daemon.api = FakeApi()
+    daemon.seen = {}
+    daemon.last_typing_time = {}
+    daemon.last_push_time = {}
+    daemon.is_running = True
+    return daemon
+
+
+def test_already_read_message_suppresses_push(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=1000, sent=sent)
+    event = parse_message_update([4, 1000, 0, 555, int(time.time()) - 30, "уже виденное", {}, {}])
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+    assert sent == []
+    assert "[ПРОЧИТАНО]" in caplog.text
+    assert "[TIMING]" in caplog.text and "rchk=1" in caplog.text
+
+
+def test_unread_message_still_pushes(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=999, sent=sent)
+    event = parse_message_update([4, 1000, 0, 555, int(time.time()) - 1, "новое", {}, {}])
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+    assert len(sent) == 1
+    assert "[ПРОЧИТАНО]" not in caplog.text
+    assert "rchk=0" in caplog.text

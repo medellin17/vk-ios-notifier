@@ -171,6 +171,24 @@ class VkMobileApi:
             pass
         return title  # fallback intentionally not cached: retry on next message
 
+    def incoming_read_watermark(self, peer_id: int) -> Optional[int]:
+        """Global id of the last incoming message already read in this peer.
+
+        ``in_read`` from ``messages.getConversationsById`` is the global
+        message id up to which incoming messages are read: an event with
+        ``message_id <= in_read`` was already read elsewhere. Returns None
+        when unknown (API error / missing field) — callers fail open.
+        """
+        try:
+            resp = self.call("messages.getConversationsById", {"peer_ids": str(peer_id)})
+            items = resp.get("items") if isinstance(resp, dict) else None
+            if items:
+                value = items[0].get("in_read")
+                return int(value) if value is not None else None
+        except Exception:
+            return None
+        return None
+
 
 def server_host(server: str) -> str:
     """Public helper for logging: host part of a longpoll server value only."""
