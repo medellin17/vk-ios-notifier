@@ -116,3 +116,41 @@ def test_timing_log_has_numbers_but_no_message_text(tmp_path, monkeypatch, caplo
     line = timing_lines[0]
     assert "vk_age=" in line and "resolve=" in line and "bark=" in line and "ok=True" in line
     assert "секретный" not in line
+
+
+def test_resolve_chat_title_plural_shape_and_cache():
+    from mobile_longpoll_client.client import VkMobileApi
+
+    api = VkMobileApi(token="vk1.fake")
+    calls = []
+
+    def fake_call(method, params=None, timeout=None):
+        calls.append((method, dict(params or {})))
+        return {"count": 1, "items": [{"chat_settings": {"title": "Тестовая беседа"}}]}
+
+    api.call = fake_call  # instance-level monkeypatch, no network
+    assert api.resolve_conversation_title(2000000007) == "Тестовая беседа"
+    assert calls[0][0] == "messages.getConversationsById"
+    assert calls[0][1] == {"peer_ids": "2000000007"}
+    # second resolve hits the cache, no new API call
+    assert api.resolve_conversation_title(2000000007) == "Тестовая беседа"
+    assert len(calls) == 1
+
+
+def test_resolve_chat_title_failure_not_cached():
+    from mobile_longpoll_client.client import VKError, VkMobileApi
+
+    api = VkMobileApi(token="vk1.fake")
+
+    def failing_call(method, params=None, timeout=None):
+        raise VKError(3, "method unavailable")
+
+    api.call = failing_call
+    assert api.resolve_conversation_title(2000000009) == "Беседа 9"
+
+    def ok_call(method, params=None, timeout=None):
+        return {"count": 1, "items": [{"chat_settings": {"title": "Позже нашлась"}}]}
+
+    api.call = ok_call
+    # fallback was not cached, so the retry succeeds
+    assert api.resolve_conversation_title(2000000009) == "Позже нашлась"

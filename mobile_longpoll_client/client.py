@@ -146,8 +146,8 @@ class VkMobileApi:
                     name = " ".join(
                         p for p in (item.get("first_name", ""), item.get("last_name", "")) if p
                     ).strip()
-                    if uid:
-                        self._users_cache[uid] = name or f"id{uid}"
+                    if uid and name:
+                        self._users_cache[uid] = name
             except Exception:
                 pass
         return {int(u): self._users_cache.get(int(u), f"id{int(u)}") for u in user_ids}
@@ -155,18 +155,21 @@ class VkMobileApi:
     def resolve_conversation_title(self, peer_id: int) -> str:
         if peer_id in self._chats_cache:
             return self._chats_cache[peer_id]
-        title = f"Чат {peer_id}"
+        # Fallback uses the chat offset (peer_id - 2_000_000_000), not the raw id.
+        title = f"Беседа {int(peer_id) - 2000000000}"
         try:
-            resp = self.call(
-                "messages.getConversationById", {"peer_id": peer_id, "extended": 0}
-            )
-            chat = (resp or {}).get("chat_settings") or {}
-            if chat.get("title"):
-                title = str(chat["title"])
+            # Singular getConversationById fails for app tokens (VK error 3);
+            # the plural variant returns items[0].chat_settings.title.
+            resp = self.call("messages.getConversationsById", {"peer_ids": str(peer_id)})
+            items = resp.get("items") if isinstance(resp, dict) else None
+            if items:
+                chat_title = (items[0].get("chat_settings") or {}).get("title") or ""
+                if chat_title:
+                    title = str(chat_title)
+                    self._chats_cache[peer_id] = title
         except Exception:
             pass
-        self._chats_cache[peer_id] = title
-        return title
+        return title  # fallback intentionally not cached: retry on next message
 
 
 def server_host(server: str) -> str:

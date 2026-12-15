@@ -112,7 +112,11 @@ class MobileLongPollDaemon:
         is_chat = peer_id > 2000000000
         author_name = "Собеседник"
         if is_chat:
-            title_peer = self.api.resolve_conversation_title(peer_id) if self.api else f"Чат {peer_id}"
+            title_peer = (
+                self.api.resolve_conversation_title(peer_id)
+                if self.api
+                else f"Беседа {peer_id - 2000000000}"
+            )
             from_raw = event["extra_data"].get("from")
             if from_raw:
                 try:
@@ -187,7 +191,7 @@ class MobileLongPollDaemon:
         uid = int(event["user_id"])
         name = self.api.resolve_users([uid]).get(uid, f"id{uid}") if self.api else f"id{uid}"
         if event["is_chat"]:
-            title = f"VK: {self.api.resolve_conversation_title(event['peer_id']) if self.api else 'Чат'}"
+            title = f"VK: {self.api.resolve_conversation_title(event['peer_id']) if self.api else 'Беседа'}"
             text = f"{name} печатает..."
         else:
             title, text = f"VK: {name}", "печатает..."
