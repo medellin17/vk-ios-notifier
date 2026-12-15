@@ -245,3 +245,55 @@ def test_unread_message_still_pushes(tmp_path, monkeypatch, caplog):
     assert len(sent) == 1
     assert "[ПРОЧИТАНО]" not in caplog.text
     assert "rchk=0" in caplog.text
+
+
+# Regression: second branch (existing peer, new msg_id) must apply the same
+# read check; a broken-indent edit once dropped it there (rchk stayed "-").
+def test_existing_peer_read_message_suppresses_push(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=1000, sent=sent)
+    daemon.seen = {"555": {"msg_id": 999, "snippet": "предыдущее сообщение"}}
+    event = parse_message_update([4, 1000, 0, 555, int(time.time()) - 5, "совсем новый текст", {}, {}])
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+    assert sent == []
+    assert "[ПРОЧИТАНО]" in caplog.text
+    assert "rchk=1" in caplog.text
+
+
+def test_existing_peer_unread_message_pushes(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=999, sent=sent)
+    daemon.seen = {"555": {"msg_id": 999, "snippet": "предыдущее сообщение"}}
+    event = parse_message_update([4, 1000, 0, 555, int(time.time()) - 5, "совсем новый текст", {}, {}])
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+    assert len(sent) == 1
+    assert "[НОВОЕ ЛС]" in caplog.text
+    assert "rchk=0" in caplog.text
+
+
+# Regression: minor-edit branch must neither push nor raise (broken indent
+# once made it fall through to the bark send with undefined t_bark).
+def test_minor_edit_suppresses_without_push_or_error(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=999, sent=sent)
+    daemon.seen = {"555": {"msg_id": 999, "snippet": "привет мир"}}
+    daemon.last_push_time = {"555": time.time()}
+    event = parse_message_update([4, 1000, 0, 555, int(time.time()) - 2, "привет миp", {}, {}])
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)  # must not raise
+    assert sent == []
+    assert "[ПРАВКА ОПЕЧАТКИ]" in caplog.text

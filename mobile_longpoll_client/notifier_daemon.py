@@ -183,10 +183,7 @@ class MobileLongPollDaemon:
         now = time.time()
         push_url = f"https://vk.ru/im?sel={peer_id}"
 
-        if peer_key not in self.seen:
-            self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
-            save_seen_cache(self.seen)
-            self.last_push_time[peer_key] = now
+        def push_or_skip_read() -> None:
             if message_already_read():
                 logger.info("[ПРОЧИТАНО] %s (пуш подавлен: уже прочитано)", title)
                 log_timing()
@@ -195,6 +192,12 @@ class MobileLongPollDaemon:
                 t_bark = time.time()
                 bark_ok = send_bark_push(self.bark_key, title, snippet, url=push_url)
                 log_timing(time.time() - t_bark, bark_ok)
+
+        if peer_key not in self.seen:
+            self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
+            save_seen_cache(self.seen)
+            self.last_push_time[peer_key] = now
+            push_or_skip_read()
         elif int(old.get("msg_id", -1)) != int(event["message_id"]):
             if now - self.last_push_time.get(peer_key, 0) < 25 and is_minor_edit(old_norm, snippet_norm):
                 self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
@@ -205,10 +208,7 @@ class MobileLongPollDaemon:
                 self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
                 save_seen_cache(self.seen)
                 self.last_push_time[peer_key] = now
-                logger.info("[НОВОЕ ЛС] %s -> %s", title, snippet)
-                t_bark = time.time()
-            bark_ok = send_bark_push(self.bark_key, title, snippet, url=push_url)
-            log_timing(time.time() - t_bark, bark_ok)
+                push_or_skip_read()
         else:
             self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
             save_seen_cache(self.seen)
