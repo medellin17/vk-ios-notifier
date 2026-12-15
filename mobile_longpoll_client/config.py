@@ -37,7 +37,7 @@ CREDENTIAL_REFRESH_SEC = 600
 # often marks a message read a few seconds after we receive the longpoll
 # event (we are faster than the phone), so re-check in_read at window end
 # and push only if still unread.
-PUSH_GRACE_SEC = 6.0
+PUSH_GRACE_SEC = 3.0
 
 # Reuse project-wide knobs from the web longpoll client when available.
 try:
