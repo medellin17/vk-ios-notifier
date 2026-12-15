@@ -33,6 +33,11 @@ REQUEST_TIMEOUT_SEC = 95
 # (hourly failed=2/3), but late delivery batches were observed 44-52 min into
 # key life; refreshing every 10 min tests that hypothesis.
 CREDENTIAL_REFRESH_SEC = 600
+# Grace window from the message timestamp before pushing: the official app
+# often marks a message read a few seconds after we receive the longpoll
+# event (we are faster than the phone), so re-check in_read at window end
+# and push only if still unread.
+PUSH_GRACE_SEC = 6.0
 
 # Reuse project-wide knobs from the web longpoll client when available.
 try:

@@ -93,6 +93,7 @@ def test_timing_log_has_numbers_but_no_message_text(tmp_path, monkeypatch, caplo
     import mobile_longpoll_client.notifier_daemon as daemon_mod
 
     monkeypatch.setattr(cfg_mod, "CACHE_FILE", tmp_path / "seen_cache.json")
+    monkeypatch.setattr(daemon_mod, "PUSH_GRACE_SEC", 0.0)
     monkeypatch.setattr(daemon_mod, "send_bark_push", lambda *a, **k: True)
 
     daemon = daemon_mod.MobileLongPollDaemon.__new__(daemon_mod.MobileLongPollDaemon)
@@ -175,6 +176,7 @@ def _daemon_with_fake_api(tmp_path, monkeypatch, watermark, sent):
     import mobile_longpoll_client.notifier_daemon as daemon_mod
 
     monkeypatch.setattr(cfg_mod, "CACHE_FILE", tmp_path / "seen_cache.json")
+    monkeypatch.setattr(daemon_mod, "PUSH_GRACE_SEC", 0.0)
 
     def fake_send(*a, **k):
         sent.append(a)
@@ -183,6 +185,10 @@ def _daemon_with_fake_api(tmp_path, monkeypatch, watermark, sent):
     monkeypatch.setattr(daemon_mod, "send_bark_push", fake_send)
 
     class FakeApi:
+        def __init__(self, wm):
+            # int -> constant; list -> sequence consumed one per call (last sticks)
+            self._seq = list(wm) if isinstance(wm, (list, tuple)) else [wm]
+
         def resolve_users(self, ids):
             return {i: "Тестовый Собеседник" for i in ids}
 
@@ -190,12 +196,12 @@ def _daemon_with_fake_api(tmp_path, monkeypatch, watermark, sent):
             return "Тестовая Беседа"
 
         def incoming_read_watermark(self, pid):
-            return watermark
+            return self._seq.pop(0) if len(self._seq) > 1 else self._seq[0]
 
     daemon = daemon_mod.MobileLongPollDaemon.__new__(daemon_mod.MobileLongPollDaemon)
     daemon.bark_key = "fake-key"
     daemon.proxy = None
-    daemon.api = FakeApi()
+    daemon.api = FakeApi(watermark)
     daemon.seen = {}
     daemon.last_typing_time = {}
     daemon.last_push_time = {}
@@ -279,6 +285,52 @@ def test_existing_peer_unread_message_pushes(tmp_path, monkeypatch, caplog):
     assert len(sent) == 1
     assert "[НОВОЕ ЛС]" in caplog.text
     assert "rchk=0" in caplog.text
+
+
+# Grace window: message unread at first check, read by the recheck -> no push.
+def test_delayed_recheck_suppresses_after_grace(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    import mobile_longpoll_client.notifier_daemon as daemon_mod
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=[999, 1000], sent=sent)
+    monkeypatch.setattr(daemon_mod, "PUSH_GRACE_SEC", 1.2)
+    event = parse_message_update([4, 1000, 0, 555, int(time.time()), "только что пришло", {}, {}])
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+        for _ in range(60):
+            if "[ПРОЧИТАНО]" in caplog.text:
+                break
+            time.sleep(0.05)
+    assert sent == []
+    assert "[ПРОЧИТАНО]" in caplog.text
+    assert "rchk=1" in caplog.text and "wait=" in caplog.text
+
+
+# Grace window: still unread at recheck -> push goes out after the wait.
+def test_delayed_recheck_pushes_if_still_unread(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    import mobile_longpoll_client.notifier_daemon as daemon_mod
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=[999, 999], sent=sent)
+    monkeypatch.setattr(daemon_mod, "PUSH_GRACE_SEC", 1.2)
+    event = parse_message_update([4, 1000, 0, 555, int(time.time()), "только что пришло", {}, {}])
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+        assert sent == []  # grace not yet elapsed, thread sleeping
+        for _ in range(60):
+            if sent:
+                break
+            time.sleep(0.05)
+    assert len(sent) == 1
+    assert "rchk=0" in caplog.text and "wait=" in caplog.text
 
 
 # Regression: minor-edit branch must neither push nor raise (broken indent

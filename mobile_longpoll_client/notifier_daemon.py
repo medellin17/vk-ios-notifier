@@ -9,6 +9,7 @@ import argparse
 import json
 import logging
 import os
+import threading
 import time
 import urllib.request
 from typing import Any, Dict, Optional
@@ -17,6 +18,7 @@ from .client import VkMobileApi, VKError, VKAuthError, server_host
 from .config import (
     CREDENTIAL_REFRESH_SEC,
     POLL_WAIT_SEC,
+    PUSH_GRACE_SEC,
     get_app_token,
     get_bark_key,
     get_proxy_url,
@@ -156,22 +158,24 @@ class MobileLongPollDaemon:
         resolve_sec = time.time() - t_entry
         read_state = "-"  # "-" unknown, "0" checked still unread, "1" already read
 
-        def log_timing(bark_sec: Optional[float] = None, ok: Optional[bool] = None) -> None:
+        def log_timing(
+            bark_sec: Optional[float] = None, ok: Optional[bool] = None, wait_sec: float = 0.0
+        ) -> None:
             # Numbers only: no message text, names, or peer ids in this line.
             vk_age = t_entry - int(event.get("timestamp") or 0)
             bark_part = f"bark={bark_sec:.2f}s" if bark_sec is not None else "bark=na"
             ok_part = f" ok={bool(ok)}" if ok is not None else ""
             logger.info(
-                "[TIMING] vk_age=%.1fs resolve=%.2fs %s%s rchk=%s",
-                vk_age, resolve_sec, bark_part, ok_part, read_state,
+                "[TIMING] vk_age=%.1fs resolve=%.2fs %s%s rchk=%s wait=%.1fs",
+                vk_age, resolve_sec, bark_part, ok_part, read_state, wait_sec,
             )
 
-        def message_already_read() -> bool:
+        def message_already_read(force: bool = False) -> bool:
             # Suppress pushes for messages the user already read in another
             # client by the time we process the event (longpoll delivery can
             # lag). Fail open: unknown watermark -> push as before.
             nonlocal read_state
-            if read_state == "-":
+            if force or read_state == "-":
                 wm = self.api.incoming_read_watermark(peer_id) if self.api else None
                 if wm is not None:
                     read_state = "1" if int(event["message_id"]) <= wm else "0"
@@ -187,11 +191,35 @@ class MobileLongPollDaemon:
             if message_already_read():
                 logger.info("[ПРОЧИТАНО] %s (пуш подавлен: уже прочитано)", title)
                 log_timing()
+                return
+            # The official app often marks the message read a few seconds
+            # after our check (we receive the event faster than the phone).
+            # Hold the push until PUSH_GRACE_SEC past the message timestamp,
+            # then re-check: push only if still unread. Runs in a thread so
+            # the poll loop is never blocked by the grace sleep.
+            wait_sec = max(
+                0.0, PUSH_GRACE_SEC - (time.time() - int(event.get("timestamp") or 0))
+            )
+
+            def delayed_push() -> None:
+                try:
+                    if wait_sec > 0:
+                        time.sleep(wait_sec)
+                    if message_already_read(force=True):
+                        logger.info("[ПРОЧИТАНО] %s (пуш подавлен после ожидания)", title)
+                        log_timing(wait_sec=wait_sec)
+                        return
+                    logger.info("[НОВОЕ ЛС] %s -> %s", title, snippet)
+                    t_bark = time.time()
+                    bark_ok = send_bark_push(self.bark_key, title, snippet, url=push_url)
+                    log_timing(time.time() - t_bark, bark_ok, wait_sec=wait_sec)
+                except Exception as e:  # keep the poll loop alive
+                    logger.error("Отложенный пуш: %s", type(e).__name__)
+
+            if wait_sec > 0:
+                threading.Thread(target=delayed_push, daemon=True).start()
             else:
-                logger.info("[НОВОЕ ЛС] %s -> %s", title, snippet)
-                t_bark = time.time()
-                bark_ok = send_bark_push(self.bark_key, title, snippet, url=push_url)
-                log_timing(time.time() - t_bark, bark_ok)
+                delayed_push()
 
         if peer_key not in self.seen:
             self.seen[peer_key] = {"msg_id": event["message_id"], "snippet": snippet}
