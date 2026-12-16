@@ -22,6 +22,7 @@ from .config import (
     get_app_token,
     get_bark_key,
     get_proxy_url,
+    get_skip_muted,
     load_seen_cache,
     save_seen_cache,
 )
@@ -30,6 +31,7 @@ from .parsing import (
     is_minor_edit,
     normalize_text,
     parse_message_update,
+    parse_muted_peers,
     parse_typing_update,
 )
 
@@ -39,6 +41,7 @@ except Exception:  # pragma: no cover
     TYPING_COOLDOWN_SEC = 180
 
 ENABLE_TYPING_NOTIFICATIONS = False  # mirrors longpoll_client default
+MUTE_REFRESH_SEC = 600  # re-read muted chats every 10 min (only with VK_SKIP_MUTED=1)
 
 logger = logging.getLogger("vk_mobile_longpoll.daemon")
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
@@ -104,6 +107,27 @@ class MobileLongPollDaemon:
         self.last_typing_time: Dict[str, float] = {}
         self.last_push_time: Dict[str, float] = {}
         self.is_running = True
+        self.skip_muted = get_skip_muted()
+        self.muted_peers: set = set()
+        self.muted_at = 0.0
+
+    def _refresh_muted(self, force: bool = False) -> None:
+        """Refresh muted peers from messages.getConversations (only when VK_SKIP_MUTED=1)."""
+        if not getattr(self, "skip_muted", False) or self.api is None:
+            return
+        if not force and time.time() - getattr(self, "muted_at", 0.0) < MUTE_REFRESH_SEC:
+            return
+        try:
+            resp = self.api.call("messages.getConversations", {"count": 200, "filter": "all"})
+            self.muted_peers = parse_muted_peers(resp, time.time())
+            self.muted_at = time.time()
+        except Exception as exc:  # fail-open: keep the previous set / not muted
+            logger.info("mute refresh failed: %s", type(exc).__name__)
+
+    def _is_peer_muted(self, peer_id: int) -> bool:
+        if not getattr(self, "skip_muted", False):
+            return False
+        return peer_id in getattr(self, "muted_peers", ())
 
     def _reload_token(self) -> bool:
         token = get_app_token()
@@ -126,6 +150,9 @@ class MobileLongPollDaemon:
             event["extra_data"], event["attachments"]
         )
         if not body:
+            return
+        if self._is_peer_muted(peer_id):
+            logger.info("[МУТ] пуш подавлен peer_id=%d", peer_id)
             return
 
         is_chat = peer_id > 2000000000
@@ -299,6 +326,7 @@ class MobileLongPollDaemon:
                 ts = server_info["ts"]
 
                 while self.is_running:
+                    self._refresh_muted()
                     if time.time() - creds_at >= CREDENTIAL_REFRESH_SEC:
                         logger.info(
                             "[LONGPOLL] обновление кредов по таймеру (%d мин)",

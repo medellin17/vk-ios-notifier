@@ -118,3 +118,10 @@ systemctl restart vk-notifier
 - **Windows/Chrome Headers**: Все сетевые запросы транспорта содержат идентичный пул HTTP-заголовков (`Sec-Ch-Ua`, `User-Agent: Chrome/126 on Windows 10`, `Accept-Language: ru-RU`).
 - **Секреты**: Файлы `credentials.json`, `session.json`, `seen_cache.json` добавлены в `.gitignore` и имеют строгие файловые права (`0600`).
 - **Мониторинг истечения сессии**: При получении ошибки `VKAuthError` (код 5) демон отправляет пуш в Bark с предупреждением о необходимости обновления сессии и пытается обновить токен через `remixsid`.
+
+## Фильтр замьюченных чатов (`VK_SKIP_MUTED`)
+
+По умолчанию выключен (пуши из мута приходят). `VK_SKIP_MUTED=1` в env/`.env`
+включает подавление пушей из чатов/каналов с `push_settings.disabled_forever`
+или будущим `disabled_until` (список обновляется раз в 10 минут через
+`messages.getConversations`; ошибка API — fail-open, лог `[МУТ]`).

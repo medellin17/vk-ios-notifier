@@ -349,3 +349,77 @@ def test_minor_edit_suppresses_without_push_or_error(tmp_path, monkeypatch, capl
         daemon.handle_message(event)  # must not raise
     assert sent == []
     assert "[ПРАВКА ОПЕЧАТКИ]" in caplog.text
+
+
+def test_parse_muted_peers_semantics():
+    from mobile_longpoll_client.parsing import parse_muted_peers
+
+    now = 1_700_000_000
+    resp = {"items": [
+        {"conversation": {"peer": {"id": 555}, "push_settings": {"disabled_forever": True, "no_sound": True}}},
+        {"conversation": {"peer": {"id": 556}, "push_settings": {"disabled_forever": False, "no_sound": True}}},
+        {"conversation": {"peer": {"id": 557}, "push_settings": {"disabled_until": now + 60}}},
+        {"conversation": {"peer": {"id": 558}, "push_settings": {"disabled_until": now - 60}}},
+        {"conversation": {"peer": {"id": 559}}},
+        {"conversation": {"peer": {"id": 2000000001}, "push_settings": {"disabled_forever": True}}},
+        "junk",
+    ]}
+    assert parse_muted_peers(resp, now) == {555, 557, 2000000001}
+    assert parse_muted_peers(None, now) == set()
+
+
+def test_vk_skip_muted_default_off(monkeypatch):
+    monkeypatch.delenv("VK_SKIP_MUTED", raising=False)
+    assert cfg.get_skip_muted() is False  # default: muted chats still notify
+    for raw, expected in (("1", True), ("on", True), ("true", True),
+                          ("0", False), ("off", False), ("junk", False)):
+        monkeypatch.setenv("VK_SKIP_MUTED", raw)
+        assert cfg.get_skip_muted() is expected
+
+
+def test_muted_peer_skipped_only_when_toggle_on(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=999, sent=sent)
+    event = parse_message_update([4, 1000, 0, 555, int(time.time()) - 1, "из мута", {}, {}])
+    assert event is not None
+
+    # default (flag off): pushes even though peer is in the muted set
+    daemon.skip_muted = False
+    daemon.muted_peers = {555}
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+    assert len(sent) == 1 and "[МУТ]" not in caplog.text
+
+    # flag on: suppressed before name resolution / push
+    sent.clear()
+    daemon.seen = {}
+    daemon.skip_muted = True
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+    assert sent == [] and "[МУТ]" in caplog.text
+
+
+def test_refresh_muted_skipped_when_toggle_off(tmp_path, monkeypatch):
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=999, sent=[])
+    calls = []
+
+    def fake_call(method, params=None, timeout=None):
+        calls.append(method)
+        return {"items": [{"conversation": {"peer": {"id": 555},
+                                            "push_settings": {"disabled_forever": True}}}]}
+
+    daemon.api.call = fake_call
+    daemon.muted_peers = set()
+    daemon.skip_muted = False
+    daemon._refresh_muted(force=True)
+    assert calls == [] and daemon.muted_peers == set()
+
+    daemon.skip_muted = True
+    daemon._refresh_muted(force=True)
+    assert calls == ["messages.getConversations"] and daemon.muted_peers == {555}
+    # second call within the refresh window uses the cache
+    daemon._refresh_muted()
+    assert len(calls) == 1

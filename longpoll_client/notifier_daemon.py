@@ -31,10 +31,13 @@ from .config import (
     get_bark_key,
     get_configured_token,
     get_proxy_url,
+    get_skip_muted,
     load_seen_cache,
     save_seen_cache,
 )
 from .longpoll_transport import VKAPIError, VKAuthError, VKLongPollTransport
+
+MUTE_REFRESH_SEC = 600  # how often to re-read muted chats (only with VK_SKIP_MUTED=1)
 
 logger = logging.getLogger("vk_longpoll.daemon")
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
@@ -204,6 +207,35 @@ def parse_typing_event(update: list) -> Optional[Dict[str, Any]]:
     return None
 
 
+def parse_muted_peers(conversations_resp: Any, now_sec: float) -> set:
+    """Peer ids with notifications muted from messages.getConversations.
+
+    Muted = push_settings.disabled_forever or disabled_until in the future.
+    no_sound alone means "silent notifications" (still delivered) -> not muted.
+    """
+    muted = set()
+    if not isinstance(conversations_resp, dict):
+        return muted
+    for item in conversations_resp.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        conv = item.get("conversation")
+        if not isinstance(conv, dict):
+            continue
+        peer = conv.get("peer")
+        peer_id = peer.get("id") if isinstance(peer, dict) else None
+        settings = conv.get("push_settings")
+        if not isinstance(peer_id, int) or isinstance(peer_id, bool) or not isinstance(settings, dict):
+            continue
+        until = settings.get("disabled_until")
+        until_future = (
+            isinstance(until, int) and not isinstance(until, bool) and until > now_sec
+        )
+        if settings.get("disabled_forever") is True or until_future:
+            muted.add(peer_id)
+    return muted
+
+
 async def send_bark_push_async(
     session: aiohttp.ClientSession,
     bark_key: str,
@@ -258,6 +290,29 @@ class VKLongPollDaemon:
         self.is_running = True
         self._transport: Optional[VKLongPollTransport] = None
         self._bark_session: Optional[aiohttp.ClientSession] = None
+        self.skip_muted = get_skip_muted()
+        self.muted_peers: set = set()
+        self.muted_at = 0.0
+
+    async def _refresh_muted(self, force: bool = False) -> None:
+        """Refresh muted peers from messages.getConversations (only when VK_SKIP_MUTED=1)."""
+        if not getattr(self, "skip_muted", False) or self._transport is None:
+            return
+        if not force and time.time() - getattr(self, "muted_at", 0.0) < MUTE_REFRESH_SEC:
+            return
+        try:
+            resp = await self._transport.call_method(
+                "messages.getConversations", {"count": 200, "filter": "all"}
+            )
+            self.muted_peers = parse_muted_peers(resp, time.time())
+            self.muted_at = time.time()
+        except Exception as exc:  # fail-open
+            logger.info("mute refresh failed: %s", type(exc).__name__)
+
+    def _is_peer_muted(self, peer_id: int) -> bool:
+        if not getattr(self, "skip_muted", False):
+            return False
+        return peer_id in getattr(self, "muted_peers", ())
 
     async def initialize(self):
         """Проверяет токен, при необходимости обновляет его и настраивает транспорт."""
@@ -301,6 +356,9 @@ class VKLongPollDaemon:
 
         # 2. Игнорируем собственные реплики и таймштампы
         if is_ignored_snippet(body):
+            return
+        if self._is_peer_muted(peer_id):
+            logger.info("[МУТ] пуш подавлен peer_id=%s", peer_id)
             return
 
         # 3. Разрешаем имя отправителя и заголовок
@@ -439,6 +497,7 @@ class VKLongPollDaemon:
                 # 2. Опрос событий в цикле
                 while self.is_running:
                     await self.check_periodic_token_refresh()
+                    await self._refresh_muted()
 
                     poll_res = await self._transport.poll(server, key, ts, wait=POLL_WAIT_SEC)
                     action = poll_res.get("action")

@@ -115,6 +115,15 @@ def get_proxy_url() -> Optional[str]:
     return proxy if proxy else None
 
 
+def get_skip_muted() -> bool:
+    """VK_SKIP_MUTED: подавлять пуши из замьюченных чатов/каналов (по умолчанию выкл)."""
+    for raw in (os.getenv("VK_SKIP_MUTED", ""), str(read_env_dict().get("VK_SKIP_MUTED", ""))):
+        value = raw.strip().lower()
+        if value:
+            return value in ("1", "true", "yes", "on")
+    return False
+
+
 def get_remixsid() -> Optional[str]:
     """Возвращает куку remixsid из окружения, .env или session.json."""
     sid = os.getenv("REMIXSID", "").strip()

@@ -208,3 +208,36 @@ class TestTransportExceptions(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+class TestMutedChats(unittest.TestCase):
+    def test_parse_muted_peers(self):
+        from longpoll_client.notifier_daemon import parse_muted_peers
+
+        now = 1_700_000_000
+        resp = {"items": [
+            {"conversation": {"peer": {"id": 10}, "push_settings": {"disabled_forever": True}}},
+            {"conversation": {"peer": {"id": 11}, "push_settings": {"no_sound": True}}},
+            {"conversation": {"peer": {"id": 12}, "push_settings": {"disabled_until": now + 5}}},
+            {"conversation": {"peer": {"id": 13}, "push_settings": {"disabled_until": now - 5}}},
+            {"conversation": {"peer": {"id": 14}}},
+        ]}
+        self.assertEqual(parse_muted_peers(resp, now), {10, 12})
+        self.assertEqual(parse_muted_peers(None, now), set())
+
+    def test_skip_muted_default_off(self):
+        import os
+        from longpoll_client.config import get_skip_muted
+
+        old = os.environ.pop("VK_SKIP_MUTED", None)
+        try:
+            self.assertFalse(get_skip_muted())
+            os.environ["VK_SKIP_MUTED"] = "1"
+            self.assertTrue(get_skip_muted())
+            os.environ["VK_SKIP_MUTED"] = "0"
+            self.assertFalse(get_skip_muted())
+        finally:
+            if old is None:
+                os.environ.pop("VK_SKIP_MUTED", None)
+            else:
+                os.environ["VK_SKIP_MUTED"] = old

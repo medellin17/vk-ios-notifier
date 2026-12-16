@@ -78,6 +78,15 @@ except Exception:  # standalone fallback: read BASE_DIR/.env directly
         return proxy or None
 
 
+def get_skip_muted() -> bool:
+    """VK_SKIP_MUTED: suppress pushes from muted chats (default: off = notify)."""
+    for raw in (os.getenv("VK_SKIP_MUTED", ""), str(read_env_dict().get("VK_SKIP_MUTED", ""))):
+        value = raw.strip().lower()
+        if value:
+            return value in ("1", "true", "yes", "on")
+    return False
+
+
 def _token_from_account_json(path: Path) -> Optional[str]:
     """Extract ``accessToken`` from an official-app account.json payload.
 

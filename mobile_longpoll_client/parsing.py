@@ -89,11 +89,42 @@ def is_minor_edit(old_text: str, new_text: str) -> bool:
     return SequenceMatcher(None, old_text, new_text).ratio() >= EDIT_SIMILARITY_THRESHOLD
 
 
+def parse_muted_peers(conversations_resp: Any, now_sec: float) -> set:
+    """Peer ids with notifications muted from a messages.getConversations response.
+
+    Muted = push_settings.disabled_forever or disabled_until in the future.
+    no_sound alone means "silent notifications" (still delivered) -> not muted.
+    Unknown/malformed entries are skipped (fail-open: not muted).
+    """
+    muted = set()
+    if not isinstance(conversations_resp, dict):
+        return muted
+    for item in conversations_resp.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        conv = item.get("conversation")
+        if not isinstance(conv, dict):
+            continue
+        peer = conv.get("peer")
+        peer_id = peer.get("id") if isinstance(peer, dict) else None
+        settings = conv.get("push_settings")
+        if not isinstance(peer_id, int) or isinstance(peer_id, bool) or not isinstance(settings, dict):
+            continue
+        until = settings.get("disabled_until")
+        until_future = (
+            isinstance(until, int) and not isinstance(until, bool) and until > now_sec
+        )
+        if settings.get("disabled_forever") is True or until_future:
+            muted.add(peer_id)
+    return muted
+
+
 __all__ = [
     "EDIT_SUPPRESSION_WINDOW_SEC",
     "attachment_label",
     "is_minor_edit",
     "normalize_text",
     "parse_message_update",
+    "parse_muted_peers",
     "parse_typing_update",
 ]
