@@ -24,6 +24,11 @@ DEFAULT_ACCOUNT_JSON = (
 )
 
 VK_API_VERSION = "5.131"
+# auth.getExchangeToken returns users_exchange_tokens/common_token only in 5.199+.
+REFRESH_API_VERSION = "5.199"
+DEFAULT_APP_CLIENT_ID = 2274003
+APP_CLIENT_SECRET_ENV = "VK_CLIENT_SECRET"
+EXCHANGE_TOKEN_ENV = "VK_EXCHANGE_TOKEN"
 LP_VERSION = 2
 LONGPOLL_VERSION = 2
 POLL_WAIT_SEC = 25
@@ -129,6 +134,63 @@ def get_app_token() -> Optional[str]:
         if token:
             return token
     return _token_from_account_json(get_account_json_path())
+
+
+def _get_setting(name: str) -> str:
+    return os.getenv(name, "").strip() or str(read_env_dict().get(name, "")).strip()
+
+
+def get_exchange_token() -> Optional[str]:
+    """Long-lived exchange token for auth.refreshTokens (never logged)."""
+    return _get_setting(EXCHANGE_TOKEN_ENV) or None
+
+
+def get_client_secret() -> Optional[str]:
+    """VK Android app api_secret for auth.refreshTokens (never logged)."""
+    return _get_setting(APP_CLIENT_SECRET_ENV) or None
+
+
+def get_client_id() -> int:
+    raw = _get_setting("VK_CLIENT_ID")
+    try:
+        return int(raw) if raw else DEFAULT_APP_CLIENT_ID
+    except ValueError:
+        return DEFAULT_APP_CLIENT_ID
+
+
+def persist_app_token(token: str, env_file: Optional[Path] = None) -> bool:
+    """Atomically write VK_APP_TOKEN into .env (0600); returns False on failure.
+
+    The token value is never logged. Existing unrelated lines are preserved.
+    """
+    path = env_file or (BASE_DIR / ".env")
+    if not path.is_file():
+        return False
+    tmp_path = path.with_name(path.name + ".tmp")
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        out = []
+        found = False
+        for line in lines:
+            key = line.split("=", 1)[0].strip() if "=" in line else ""
+            if key in ("VK_APP_TOKEN", "VK_ACCESS_TOKEN"):
+                if not found:
+                    out.append("VK_APP_TOKEN=" + token)
+                    found = True
+                continue
+            out.append(line)
+        if not found:
+            out.append("VK_APP_TOKEN=" + token)
+        tmp_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        return True
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
 
 
 def load_seen_cache() -> dict:

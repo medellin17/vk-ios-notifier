@@ -21,9 +21,13 @@ from .config import (
     PUSH_GRACE_SEC,
     get_app_token,
     get_bark_key,
+    get_client_id,
+    get_client_secret,
+    get_exchange_token,
     get_proxy_url,
     get_skip_muted,
     load_seen_cache,
+    persist_app_token,
     save_seen_cache,
 )
 from .parsing import (
@@ -138,6 +142,33 @@ class MobileLongPollDaemon:
             self.api = VkMobileApi(token=token, proxy=self.proxy)
         else:
             self.api.update_token(token)
+        return True
+
+    def _refresh_token_via_exchange(self) -> bool:
+        """Refresh access_token via auth.refreshTokens when VK returns error 5."""
+        exchange_token = get_exchange_token()
+        client_secret = get_client_secret()
+        if not exchange_token or not client_secret or self.api is None:
+            return False
+        try:
+            result = self.api.refresh_access_token(
+                exchange_token, get_client_id(), client_secret
+            )
+        except VKError as e:
+            logger.warning(
+                "auth.refreshTokens ошибка VK %s: %s", e.code, e.msg[:160]
+            )
+            return False
+        except Exception as e:
+            logger.warning("auth.refreshTokens сбой: %s", type(e).__name__)
+            return False
+        token = result["token"]
+        self.api.update_token(token)
+        saved = persist_app_token(token)
+        logger.info(
+            "Access token обновлён через auth.refreshTokens (len=%d expires_in=%ds saved_to_env=%s)",
+            len(token), int(result.get("expires_in", 0)), saved,
+        )
         return True
 
     def handle_message(self, event: Dict[str, Any]) -> None:
@@ -304,9 +335,13 @@ class MobileLongPollDaemon:
         if not self.bark_key:
             logger.error("BARK_KEY не найден в конфигурации! Задайте его в .env")
             raise SystemExit(1)
-        if not self._reload_token() or not self.api.check_token():
-            logger.error("Токен официального приложения недействителен.")
+        if not self._reload_token():
             raise SystemExit(1)
+        if not self.api.check_token():
+            if not self._refresh_token_via_exchange() or not self.api.check_token():
+                logger.error("Токен официального приложения недействителен.")
+                raise SystemExit(1)
+            logger.info("Токен обновлён при старте через auth.refreshTokens.")
 
         server_info: Optional[Dict[str, Any]] = None
         creds_at = 0.0
@@ -374,9 +409,12 @@ class MobileLongPollDaemon:
                         break
                     time.sleep(1)
             except VKAuthError as e:
-                logger.warning("Токен отклонён (%s). Перечитываю токен из источника...", e.code)
-                self._reload_token()
+                logger.warning("Токен отклонён (%s).", e.code)
                 server_info = None
+                if e.code == 5 and self._refresh_token_via_exchange():
+                    continue
+                logger.warning("Перечитываю токен из источника...")
+                self._reload_token()
                 time.sleep(5)
             except KeyboardInterrupt:
                 raise

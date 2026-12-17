@@ -151,7 +151,7 @@ python3 src/web_notifier.py
 - Токен: `VK_APP_TOKEN`/`VK_ACCESS_TOKEN` (env/`.env`) или поле `accessToken` в `account.json` приложения (`VK_ACCOUNT_JSON`). Значение токена нигде не логируется.
 - Цикл: `messages.getLongPollServer` (lp_version=2) → `a_check` (version=2) → события type 4/61/62 → Bark-пуши.
 - Только стандартная библиотека Python.
-- Живьём проверено (декабрь 2026): инициализация, a_check-цикл, текстовое сообщение → Bark-пуш, включая развёрнутый на vps2 сервис `mobile-vk-notifier`. Не проверены: срок жизни/обновление токена вне приложения при долгой работе и поведение с серверного IP при длительной службе (см. `BACKLOG.md`, динамика-8).
+- Живьём проверено (декабрь 2026): инициализация, a_check-цикл, текстовое сообщение → Bark-пуш, включая развёрнутый на vps2 сервис `mobile-vk-notifier`; стабильная работа с серверного IP ~3 суток до истечения токена. Срок жизни токена официального приложения — 3 суток (`expiresInSec=259200`); при истечении (VK error 5 `access_token has expired`) демон автоматически обновляет токен через `auth.refreshTokens`, если заданы `VK_EXCHANGE_TOKEN` и `VK_CLIENT_SECRET` (см. `mobile_longpoll_client/README.md`, `BACKLOG.md`, динамика-8).
 
 ```bash
 python3 -m mobile_longpoll_client.notifier_daemon --check   # проверка токена/кредов без значений

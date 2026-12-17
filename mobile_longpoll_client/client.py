@@ -16,6 +16,7 @@ from .config import (
     LP_VERSION,
     POLL_MODE,
     POLL_WAIT_SEC,
+    REFRESH_API_VERSION,
     REQUEST_TIMEOUT_SEC,
     VK_API_VERSION,
 )
@@ -83,6 +84,66 @@ class VkMobileApi:
         )
         with self._opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _post_form_json(self, url: str, form: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            data=urllib.parse.urlencode(form).encode("utf-8"),
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": "vk-notifier/1.0",
+            },
+        )
+        with self._opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def refresh_access_token(self, exchange_token: str, client_id: int,
+                             client_secret: str) -> Dict[str, Any]:
+        """Obtain a fresh access token via auth.refreshTokens (no emulator).
+
+        Must send exchange_tokens as the raw token string, not a JSON array:
+        a JSON-encoded value is rejected with "Exchange token is invalid".
+        Returns {"token": str, "expires_in": int}; token is never logged.
+        """
+        payload = self._post_form_json(
+            "https://api.vk.ru/method/auth.refreshTokens",
+            {
+                "client_id": str(client_id),
+                "client_secret": client_secret,
+                "exchange_tokens": exchange_token,
+                "active_index": "0",
+                "scope": "all",
+                "initiator": "expired_token",
+                "v": REFRESH_API_VERSION,
+            },
+            self.timeout,
+        )
+        if isinstance(payload, dict) and "error" in payload:
+            err = payload["error"]
+            raise VKError(int(err.get("error_code", 0)), str(err.get("error_msg", "")))
+        resp = payload.get("response") if isinstance(payload, dict) else None
+        if not isinstance(resp, dict):
+            raise VKError(0, "auth.refreshTokens returned no response")
+        errors = resp.get("errors") or []
+        success = resp.get("success") or []
+        if not success:
+            if errors and isinstance(errors[0], dict):
+                raise VKError(
+                    int(errors[0].get("code", 0)),
+                    "auth.refreshTokens: " + str(errors[0].get("description", "")),
+                )
+            raise VKError(0, "auth.refreshTokens: empty response")
+        item = success[0] if isinstance(success[0], dict) else {}
+        access = item.get("access_token") or {}
+        token = str(access.get("token", "")).strip()
+        if not token:
+            raise VKError(0, "auth.refreshTokens returned no access_token")
+        try:
+            expires_in = int(access.get("expires_in", 0) or 0)
+        except (TypeError, ValueError):
+            expires_in = 0
+        return {"token": token, "expires_in": expires_in}
 
     def call(self, method: str, params: Optional[Dict[str, Any]] = None,
              timeout: Optional[int] = None) -> Any:

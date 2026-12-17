@@ -402,6 +402,76 @@ def test_muted_peer_skipped_only_when_toggle_on(tmp_path, monkeypatch, caplog):
     assert sent == [] and "[МУТ]" in caplog.text
 
 
+def test_refresh_access_token_sends_raw_exchange_token():
+    from mobile_longpoll_client.client import VkMobileApi
+
+    api = VkMobileApi(token="vk1.old")
+    seen = {}
+
+    def fake_post(url, form, timeout):
+        seen["url"] = url
+        seen["form"] = dict(form)
+        return {"response": {"errors": [], "success": [
+            {"access_token": {"token": "vk1.new", "expires_in": 259200}}
+        ]}}
+
+    api._post_form_json = fake_post
+    out = api.refresh_access_token("exch-raw", 2274003, "fake-secret")
+    assert out == {"token": "vk1.new", "expires_in": 259200}
+    assert seen["url"].endswith("/method/auth.refreshTokens")
+    assert seen["form"]["exchange_tokens"] == "exch-raw"
+    assert seen["form"]["v"] == "5.199"
+    assert seen["form"]["initiator"] == "expired_token"
+    assert seen["form"]["scope"] == "all"
+
+
+def test_refresh_access_token_raises_vk_error():
+    import pytest
+    from mobile_longpoll_client.client import VKError, VkMobileApi
+
+    api = VkMobileApi(token="vk1.old")
+    api._post_form_json = lambda *a: {"response": {"errors": [
+        {"index": 0, "code": 5, "description": "Exchange token is invalid"}
+    ], "success": []}}
+    with pytest.raises(VKError) as exc:
+        api.refresh_access_token("bad", 2274003, "fake-secret")
+    assert exc.value.code == 5
+
+
+def test_persist_app_token_updates_env_atomically(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("BARK_KEY=abc\nVK_APP_TOKEN=vk1.old\n", encoding="utf-8")
+    assert cfg.persist_app_token("vk1.new", env_file) is True
+    assert env_file.read_text(encoding="utf-8") == "BARK_KEY=abc\nVK_APP_TOKEN=vk1.new\n"
+    assert (env_file.stat().st_mode & 0o777) == 0o600
+    assert not (tmp_path / ".env.tmp").exists()
+
+
+def test_daemon_refresh_token_via_exchange_updates_api_and_env(monkeypatch):
+    import mobile_longpoll_client.notifier_daemon as daemon_mod
+
+    monkeypatch.setattr(daemon_mod, "get_exchange_token", lambda: "exch")
+    monkeypatch.setattr(daemon_mod, "get_client_secret", lambda: "fake-secret")
+    monkeypatch.setattr(daemon_mod, "get_client_id", lambda: 2274003)
+    saved = []
+    monkeypatch.setattr(daemon_mod, "persist_app_token", lambda t: saved.append(t) or True)
+
+    class FakeApi:
+        token = "vk1.old"
+        def update_token(self, value):
+            self.token = value
+        def refresh_access_token(self, exchange_token, client_id, client_secret):
+            assert exchange_token == "exch" and client_secret == "fake-secret"
+            return {"token": "vk1.new", "expires_in": 259200}
+
+    daemon = daemon_mod.MobileLongPollDaemon.__new__(daemon_mod.MobileLongPollDaemon)
+    daemon.proxy = None
+    daemon.api = FakeApi()
+    assert daemon._refresh_token_via_exchange() is True
+    assert daemon.api.token == "vk1.new"
+    assert saved == ["vk1.new"]
+
+
 def test_refresh_muted_skipped_when_toggle_off(tmp_path, monkeypatch):
     daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=999, sent=[])
     calls = []
