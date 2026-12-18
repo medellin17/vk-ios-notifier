@@ -55,6 +55,15 @@ def test_normalize_and_minor_edit():
     assert is_minor_edit("привет", "совсем другой текст") is False
 
 
+def test_normalize_text_decodes_vk_html():
+    assert normalize_text("Привет<br>мир &quot;да&quot; &amp; пока") == 'Привет\nмир "да" & пока'
+    assert normalize_text("a<br/><br />b &lt;ok&gt;") == "a\n\nb <ok>"
+    assert normalize_text("<b>жирный</b> текст") == "жирный текст"
+    assert normalize_text("&nbsp;пробел&nbsp;") == "пробел"
+    assert normalize_text(" &lt;br&gt; ") == "<br>"
+    assert normalize_text("a < b и c > d") == "a < b и c > d"
+
+
 def test_token_loader_shapes(tmp_path, monkeypatch):
     nested = tmp_path / "account.json"
     nested.write_text(json.dumps({"accessToken": {"S": "vk1.fake"}}), encoding="utf-8")
@@ -222,6 +231,41 @@ def test_already_read_message_suppresses_push(tmp_path, monkeypatch, caplog):
     assert sent == []
     assert "[ПРОЧИТАНО]" in caplog.text
     assert "[TIMING]" in caplog.text and "rchk=1" in caplog.text
+
+
+def test_handle_message_pushes_normalized_html_body(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=999, sent=sent)
+    event = parse_message_update(
+        [4, 1000, 0, 555, int(time.time()) - 1,
+         "Привет<br>мир &quot;да&quot; &amp; пока", {}, {}]
+    )
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+    assert len(sent) == 1
+    body = sent[0][2]
+    assert body == 'Привет\nмир "да" & пока'
+    assert "<br>" not in body and "&quot;" not in body
+
+
+def test_handle_message_keeps_attachment_label(tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    sent = []
+    daemon = _daemon_with_fake_api(tmp_path, monkeypatch, watermark=999, sent=sent)
+    event = parse_message_update(
+        [4, 1000, 0, 555, int(time.time()) - 1, "  <br> ", {"attach1_type": "doc"}, {}]
+    )
+    assert event is not None
+    with caplog.at_level(logging.INFO, logger="vk_mobile_longpoll.daemon"):
+        daemon.handle_message(event)
+    assert len(sent) == 1
+    assert sent[0][2] == "[Файл]"
 
 
 def test_oldest_message_age_picks_oldest_type4():

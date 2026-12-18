@@ -6,6 +6,7 @@ Update shapes (classic VK LongPoll, lp_version=2):
 - ``[62, user_id, chat_id]`` — typing in a group chat (63/64 are emoji variants)
 """
 
+import html
 import re
 from difflib import SequenceMatcher
 from typing import Any, Dict, Optional
@@ -73,8 +74,23 @@ def attachment_label(extra_data: Dict[str, Any], attachments: Any) -> str:
     return _ATTACHMENT_LABELS.get(kind.lower(), "[Вложение]")
 
 
+def _html_to_text(text: str) -> str:
+    """Convert VK LongPoll HTML markup to readable plain text."""
+    # Real VK line breaks first, then strip remaining tags; unescape last so
+    # literal escaped markup (e.g. &lt;br&gt;) stays visible text.
+    text = re.sub(r"<br\b[^>]*>", "\n", text or "", flags=re.IGNORECASE)
+    text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)
+    return html.unescape(text)
+
+
+def _collapse_whitespace(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[^\S\n]+", " ", line).strip() for line in text.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
 def normalize_text(text: str) -> str:
-    clean = re.sub(r"\s+", " ", (text or "").replace("\u00a0", " ")).strip()
+    clean = _collapse_whitespace(_html_to_text(text or ""))
     return re.sub(
         r"\[(Файл|Фотография|Стикер|Голосовое сообщение|Видеозапись|Аудиозапись|Запись на стене|Вложение[^\]]*)\]",
         r"\1",

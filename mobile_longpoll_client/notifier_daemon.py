@@ -177,7 +177,7 @@ class MobileLongPollDaemon:
         t_entry = time.time()  # handler receipt time, for [TIMING] diagnostics
         peer_id = int(event["peer_id"])
         peer_key = str(peer_id)
-        body = (event["text"] or "").strip() or attachment_label(
+        body = normalize_text(event["text"] or "") or attachment_label(
             event["extra_data"], event["attachments"]
         )
         if not body:

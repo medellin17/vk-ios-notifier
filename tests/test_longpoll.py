@@ -46,6 +46,17 @@ class TestMessageCleaning(unittest.TestCase):
         # Проверка устранения неразрывных пробелов
         self.assertEqual(normalize_snippet("Текст\u00a0с\u00a0пробелами"), "Текст с пробелами")
 
+    def test_normalize_snippet_decodes_html(self):
+        self.assertEqual(
+            normalize_snippet("Привет<br>мир &quot;да&quot; &amp; пока"),
+            'Привет\nмир "да" & пока',
+        )
+        self.assertEqual(normalize_snippet("a<br/><br />b &lt;ok&gt;"), "a\n\nb <ok>")
+        self.assertEqual(normalize_snippet("<b>жирный</b> текст"), "жирный текст")
+        self.assertEqual(normalize_snippet("&nbsp;пробел&nbsp;"), "пробел")
+        self.assertEqual(normalize_snippet(" &lt;br&gt; "), "<br>")
+        self.assertEqual(normalize_snippet("a < b и c > d"), "a < b и c > d")
+
     def test_is_minor_edit(self):
         old = "Привет, как твои дела?"
         new_typo_fix = "Привет, как твои дела?!"

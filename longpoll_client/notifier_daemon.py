@@ -5,6 +5,7 @@ Replaces heavy Playwright Chromium instance in 24/7 runtime.
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -71,15 +72,32 @@ def clean_duplicate_author(text: str) -> str:
     return s.strip()
 
 
+def _html_to_text(text: str) -> str:
+    """Convert VK HTML markup to readable plain text."""
+    text = re.sub(r"<br\b[^>]*>", "\n", text or "", flags=re.IGNORECASE)
+    text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)
+    return html.unescape(text)
+
+
+def _collapse_whitespace(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[^\S\n]+", " ", line).strip() for line in text.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def normalize_html_text(text: str) -> str:
+    return _collapse_whitespace(_html_to_text(text or ""))
+
+
 def normalize_snippet(text: str) -> str:
     """
     Нормализует сниппет сообщения для устранения дребезга разметки VK.
-    Оборачивание типа вложения в квадратные скобки ([Файл] <-> Файл).
+    Декодирует HTML-разметку/сущности и убирает скобки у меток вложений
+    ([Файл] <-> Файл).
     """
     if not text:
         return ""
-    clean = clean_duplicate_author(text)
-    clean = re.sub(r"\s+", " ", clean.replace("\u00a0", " ")).strip()
+    clean = clean_duplicate_author(normalize_html_text(text))
     return re.sub(
         r"\[(Файл|Фотография|Стикер|Голосовое сообщение|Видеозапись|Аудиозапись|Запись на стене|Вложение[^\]]*)\]",
         r"\1",
@@ -345,7 +363,7 @@ class VKLongPollDaemon:
 
         peer_id = event["peer_id"]
         peer_key = str(peer_id)
-        raw_text = event["text"].strip()
+        raw_text = normalize_html_text(event["text"] or "")
         now = time.time()
 
         # Формируем тело сообщения: если текста нет — определяем тип вложения
