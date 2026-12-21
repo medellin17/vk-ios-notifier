@@ -1,10 +1,12 @@
 """
 Minimal VK API + LongPoll transport for the official-app token.
 
-Only the calls the notifier needs are implemented:
-``utils.getServerTime`` (health check), ``messages.getLongPollServer``
-and the ``a_check`` longpoll itself, plus name resolution helpers.
-The access token is never logged.
+The primary path mimics Android VK 8.205 (61462): POST form calls with
+``v=5.291``, ``Authorization: Bearer``, official ``User-Agent``,
+``X-VK-Android-Client`` and ``device_id``/``lang``; LongPoll credentials come
+from ``messages.getDiff`` (LP v21) and ``a_check`` is a POST form to
+``server_lp``. The legacy ``messages.getLongPollServer`` + GET ``a_check`` v2
+path remains as a fallback. The access token is never logged.
 """
 
 import json
@@ -13,12 +15,24 @@ import urllib.request
 from typing import Any, Dict, Iterable, Optional
 
 from .config import (
+    DIFF_CONVERSATIONS_LIMIT,
+    DIFF_EVENTS,
+    DIFF_LP_VERSION,
+    DIFF_NESTED_LIMIT,
+    DIFF_POLL_MODE,
+    DIFF_POLL_VERSION,
+    DIFF_SUPPORTED_TYPES,
     LP_VERSION,
     POLL_MODE,
     POLL_WAIT_SEC,
     REFRESH_API_VERSION,
     REQUEST_TIMEOUT_SEC,
     VK_API_VERSION,
+    get_client_agent,
+    get_device_id,
+    get_external_device_id,
+    get_lang,
+    get_user_agent,
 )
 
 
@@ -38,6 +52,20 @@ class VKAuthError(VKError):
 def build_poll_params(key: str, ts: Any, wait: int = POLL_WAIT_SEC,
                       mode: int = POLL_MODE, version: int = LP_VERSION) -> Dict[str, str]:
     """Query params for one a_check iteration (no token involved)."""
+    return {
+        "act": "a_check",
+        "key": key,
+        "ts": str(ts),
+        "wait": str(wait),
+        "mode": str(mode),
+        "version": str(version),
+    }
+
+
+def build_diff_poll_params(key: str, ts: Any, wait: int = POLL_WAIT_SEC,
+                           mode: int = DIFF_POLL_MODE,
+                           version: int = DIFF_POLL_VERSION) -> Dict[str, str]:
+    """POST form params for official-style a_check (LP v21, mode 746)."""
     return {
         "act": "a_check",
         "key": key,
@@ -78,22 +106,55 @@ class VkMobileApi:
     def update_token(self, token: str) -> None:
         self._token = token
 
+    def _api_headers(self, include_auth: bool = True,
+                     accept: str = "image/webp") -> Dict[str, str]:
+        """Headers matching the official Android 8.205 API calls."""
+        headers = {
+            "Accept": accept,
+            "User-Agent": get_user_agent(),
+            "X-VK-Android-Client": "new",
+        }
+        client_agent = get_client_agent()
+        if client_agent:
+            headers["Client-Agent"] = client_agent
+        if include_auth and self._token:
+            headers["Authorization"] = "Bearer " + self._token
+        return headers
+
+    def _common_form(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        form = dict(params or {})
+        form.setdefault("v", VK_API_VERSION)
+        form.setdefault("lang", get_lang())
+        form.setdefault("https", "1")
+        device_id = get_device_id()
+        if device_id:
+            form.setdefault("device_id", device_id)
+        return form
+
     def _get_json(self, url: str, timeout: int) -> Dict[str, Any]:
-        req = urllib.request.Request(
-            url, headers={"Accept": "application/json", "User-Agent": "vk-notifier/1.0"}
-        )
+        """Legacy GET helper (old-style a_check fallback only)."""
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": get_user_agent(),
+        }
+        req = urllib.request.Request(url, headers=headers)
         with self._opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _post_form_json(self, url: str, form: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+        """POST x-www-form-urlencoded JSON helper.
+
+        Method calls carry Authorization: Bearer; refresh (expired token) and
+        LongPoll server_lp calls intentionally do not.
+        """
+        include_auth = ("/method/" in url) and ("auth.refreshTokens" not in url)
+        headers = self._api_headers(include_auth=include_auth)
+        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8"
         req = urllib.request.Request(
             url,
             data=urllib.parse.urlencode(form).encode("utf-8"),
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/x-www-form-urlencoded",
-                "User-Agent": "vk-notifier/1.0",
-            },
+            headers=headers,
+            method="POST",
         )
         with self._opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -106,17 +167,26 @@ class VkMobileApi:
         a JSON-encoded value is rejected with "Exchange token is invalid".
         Returns {"token": str, "expires_in": int}; token is never logged.
         """
+        form = {
+            "client_id": str(client_id),
+            "client_secret": client_secret,
+            "exchange_tokens": exchange_token,
+            "active_index": "0",
+            "scope": "all",
+            "initiator": "expired_token",
+            "v": REFRESH_API_VERSION,
+            "lang": get_lang(),
+            "https": "1",
+        }
+        device_id = get_device_id()
+        if device_id:
+            form["device_id"] = device_id
+        external_device_id = get_external_device_id()
+        if external_device_id:
+            form["external_device_id"] = external_device_id
         payload = self._post_form_json(
             "https://api.vk.ru/method/auth.refreshTokens",
-            {
-                "client_id": str(client_id),
-                "client_secret": client_secret,
-                "exchange_tokens": exchange_token,
-                "active_index": "0",
-                "scope": "all",
-                "initiator": "expired_token",
-                "v": REFRESH_API_VERSION,
-            },
+            form,
             self.timeout,
         )
         if isinstance(payload, dict) and "error" in payload:
@@ -147,11 +217,9 @@ class VkMobileApi:
 
     def call(self, method: str, params: Optional[Dict[str, Any]] = None,
              timeout: Optional[int] = None) -> Any:
-        query = dict(params or {})
-        query["access_token"] = self._token
-        query.setdefault("v", VK_API_VERSION)
-        url = "https://api.vk.ru/method/" + method + "?" + urllib.parse.urlencode(query)
-        data = self._get_json(url, timeout or self.timeout)
+        form = self._common_form(params)
+        url = "https://api.vk.ru/method/" + method
+        data = self._post_form_json(url, form, timeout or self.timeout)
         if isinstance(data, dict) and "error" in data:
             err = data["error"]
             code = int(err.get("error_code", 0))
@@ -169,14 +237,54 @@ class VkMobileApi:
             return False
 
     def get_long_poll_server(self) -> Dict[str, Any]:
-        """Return {server, key, ts, pts} for the a_check loop."""
+        """Legacy fallback: {server, key, ts, pts} via getLongPollServer."""
         resp = self.call(
             "messages.getLongPollServer",
             {"need_pts": 1, "lp_version": LP_VERSION},
         )
         if not isinstance(resp, dict) or "server" not in resp or "key" not in resp:
             raise VKError(0, "getLongPollServer returned no server/key")
-        return resp
+        out = dict(resp)
+        out["transport"] = "legacy"
+        return out
+
+    def get_diff_credentials(self) -> Dict[str, Any]:
+        """Official path: messages.getDiff -> {server, key, ts, transport}."""
+        params = {
+            "lp_version": str(DIFF_LP_VERSION),
+            "supported_events": DIFF_EVENTS,
+            "nested_limit": DIFF_NESTED_LIMIT,
+            "conversations_limit": DIFF_CONVERSATIONS_LIMIT,
+            "supported_types": DIFF_SUPPORTED_TYPES,
+            "more_last_msgs": json.dumps({"max": 30}, separators=(",", ":")),
+        }
+        resp = self.call("messages.getDiff", params)
+        if not isinstance(resp, dict):
+            raise VKError(0, "getDiff returned no response")
+        if resp.get("lp_server_unavailable") is True:
+            raise VKError(0, "getDiff: lp_server_unavailable")
+        creds = resp.get("credentials")
+        if not isinstance(creds, dict):
+            creds = resp
+        server = str(creds.get("server_lp") or creds.get("server") or "")
+        key = str(creds.get("key") or "")
+        if not server or not key:
+            raise VKError(0, "getDiff returned no credentials key/server_lp")
+        return {
+            "server": server,
+            "key": key,
+            "ts": creds.get("ts", resp.get("ts", "")),
+            "transport": "diff",
+        }
+
+    def get_long_poll_credentials(self) -> Dict[str, Any]:
+        """Try official getDiff/LP v21 first, fall back to legacy getLongPollServer."""
+        try:
+            return self.get_diff_credentials()
+        except VKAuthError:
+            raise
+        except Exception:
+            return self.get_long_poll_server()
 
     @staticmethod
     def poll_url(server: str, key: str, ts: Any, wait: int = POLL_WAIT_SEC,
@@ -187,10 +295,14 @@ class VkMobileApi:
         )
 
     def poll_once(self, server: str, key: str, ts: Any,
-                  wait: int = POLL_WAIT_SEC, timeout: int = REQUEST_TIMEOUT_SEC) -> Dict[str, Any]:
+                  wait: int = POLL_WAIT_SEC, timeout: int = REQUEST_TIMEOUT_SEC,
+                  transport: str = "legacy") -> Dict[str, Any]:
         """One a_check iteration. Returns the raw payload dict (ts/updates/failed)."""
-        url = self.poll_url(server, key, ts, wait=wait)
-        return self._get_json(url, timeout)
+        base = server if server.startswith("http") else "https://" + server
+        if transport == "diff":
+            form = build_diff_poll_params(key, ts, wait=wait)
+            return self._post_form_json(base, form, timeout)
+        return self._get_json(self.poll_url(base, key, ts, wait=wait), timeout)
 
     # -- name resolution with caching -------------------------------------
 

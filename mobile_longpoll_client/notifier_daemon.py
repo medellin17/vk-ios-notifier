@@ -1,8 +1,9 @@
 """
 Mobile-token VK LongPoll notifier daemon (no browser, no emulator at runtime).
 
-Flow: official-app token -> messages.getLongPollServer -> a_check loop
-(lp_version=2) -> Bark pushes. Token values are never logged.
+Flow: official-app token -> messages.getDiff (LP v21) -> POST a_check to
+server_lp -> Bark pushes. Falls back to messages.getLongPollServer + GET
+a_check v2 when getDiff is unavailable. Token values are never logged.
 """
 
 import argparse
@@ -46,6 +47,11 @@ except Exception:  # pragma: no cover
 
 ENABLE_TYPING_NOTIFICATIONS = False  # mirrors longpoll_client default
 MUTE_REFRESH_SEC = 600  # re-read muted chats every 10 min (only with VK_SKIP_MUTED=1)
+# Backoff for repeated VK auth errors (e.g. frozen account: refresh succeeds
+# but returns a token VK still rejects). Stop and alert instead of tight-looping.
+AUTH_BACKOFF_BASE_SEC = 5
+AUTH_BACKOFF_MAX_SEC = 300
+AUTH_MAX_CONSECUTIVE_FAILURES = 8
 
 logger = logging.getLogger("vk_mobile_longpoll.daemon")
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
@@ -345,15 +351,18 @@ class MobileLongPollDaemon:
 
         server_info: Optional[Dict[str, Any]] = None
         creds_at = 0.0
+        auth_failures = 0
         while self.is_running:
             try:
                 if server_info is None:
-                    logger.info("Запрос сервера LongPoll (messages.getLongPollServer)...")
-                    server_info = self.api.get_long_poll_server()
+                    logger.info("Запрос кредов LongPoll (messages.getDiff / fallback getLongPollServer)...")
+                    server_info = self.api.get_long_poll_credentials()
                     creds_at = time.time()
+                    auth_failures = 0
                     logger.info(
-                        "LongPoll сервер подключен: %s (key len=%d)",
+                        "LongPoll сервер подключен: %s transport=%s (key len=%d)",
                         server_host(str(server_info.get("server", ""))),
+                        server_info.get("transport", "legacy"),
                         len(str(server_info.get("key", ""))),
                     )
                 server = str(server_info["server"])
@@ -370,7 +379,10 @@ class MobileLongPollDaemon:
                         server_info = None
                         break
                     poll_start = time.time()
-                    data = self.api.poll_once(server, key, ts, wait=POLL_WAIT_SEC)
+                    data = self.api.poll_once(
+                        server, key, ts, wait=POLL_WAIT_SEC,
+                        transport=str(server_info.get("transport", "legacy")),
+                    )
                     receipt = time.time()
                     batch_updates = data.get("updates", []) or []
                     oldest = oldest_message_age(batch_updates, receipt)
@@ -409,13 +421,30 @@ class MobileLongPollDaemon:
                         break
                     time.sleep(1)
             except VKAuthError as e:
-                logger.warning("Токен отклонён (%s).", e.code)
                 server_info = None
-                if e.code == 5 and self._refresh_token_via_exchange():
-                    continue
-                logger.warning("Перечитываю токен из источника...")
-                self._reload_token()
-                time.sleep(5)
+                auth_failures += 1
+                logger.warning(
+                    "Токен отклонён (%s), попытка %d/%d.",
+                    e.code, auth_failures, AUTH_MAX_CONSECUTIVE_FAILURES,
+                )
+                refreshed = e.code == 5 and self._refresh_token_via_exchange()
+                if not refreshed:
+                    logger.warning("Перечитываю токен из источника...")
+                    self._reload_token()
+                if auth_failures >= AUTH_MAX_CONSECUTIVE_FAILURES:
+                    msg = (
+                        f"VK отклоняет токен {auth_failures} раз подряд — сервис "
+                        "остановлен (нужна разморозка аккаунта или новый токен)."
+                    )
+                    logger.error(msg)
+                    send_bark_push(self.bark_key, "VK: уведомления остановлены", msg)
+                    raise SystemExit(1)
+                delay = min(
+                    AUTH_BACKOFF_MAX_SEC,
+                    AUTH_BACKOFF_BASE_SEC * 2 ** (auth_failures - 1),
+                )
+                logger.info("Повтор через %d с.", delay)
+                time.sleep(delay)
             except KeyboardInterrupt:
                 raise
             except Exception as e:
@@ -432,11 +461,11 @@ def _check() -> int:
     print(f"check: token present len={len(token)} kind={token[:4]}")
     api = VkMobileApi(token=token, proxy=get_proxy_url())
     print(f"check: utils.getServerTime ok={api.check_token()}")
-    info = api.get_long_poll_server()
+    info = api.get_long_poll_credentials()
     print(
-        "check: getLongPollServer host=%s key_len=%d ts_present=%s pts_present=%s"
-        % (server_host(str(info.get("server", ""))), len(str(info.get("key", ""))),
-           "ts" in info, "pts" in info)
+        "check: LongPoll transport=%s host=%s key_len=%d ts_present=%s pts_present=%s"
+        % (info.get("transport", "legacy"), server_host(str(info.get("server", ""))),
+           len(str(info.get("key", ""))), "ts" in info, "pts" in info)
     )
     return 0
 
@@ -447,8 +476,11 @@ def _once() -> int:
         print("once: token not found")
         return 1
     api = VkMobileApi(token=token, proxy=get_proxy_url())
-    info = api.get_long_poll_server()
-    data = api.poll_once(str(info["server"]), str(info["key"]), info["ts"], wait=POLL_WAIT_SEC)
+    info = api.get_long_poll_credentials()
+    data = api.poll_once(
+        str(info["server"]), str(info["key"]), info["ts"], wait=POLL_WAIT_SEC,
+        transport=str(info.get("transport", "legacy")),
+    )
     updates = data.get("updates", []) or []
     types = [u[0] for u in updates if isinstance(u, list) and u]
     print(f"once: failed={data.get('failed')} ts_present={'ts' in data} updates={len(updates)} types={types}")

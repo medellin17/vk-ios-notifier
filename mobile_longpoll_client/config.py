@@ -23,12 +23,30 @@ DEFAULT_ACCOUNT_JSON = (
     BASE_DIR / "research" / "android-vk" / "work" / "private-pull" / "account.json"
 )
 
-VK_API_VERSION = "5.131"
-# auth.getExchangeToken returns users_exchange_tokens/common_token only in 5.199+.
-REFRESH_API_VERSION = "5.199"
+# Official Android 8.205 (61462) API contract, confirmed by static analysis
+# and live capture on a test account. Keep legacy LP v2 constants for the
+# fallback path (messages.getLongPollServer + GET a_check).
+VK_API_VERSION = "5.291"
+REFRESH_API_VERSION = "5.291"
 DEFAULT_APP_CLIENT_ID = 2274003
 APP_CLIENT_SECRET_ENV = "VK_CLIENT_SECRET"
 EXCHANGE_TOKEN_ENV = "VK_EXCHANGE_TOKEN"
+# getDiff / LongPoll v21 (official IM path).
+DIFF_LP_VERSION = 21
+DIFF_POLL_MODE = 746
+DIFF_POLL_VERSION = 21
+DIFF_EVENTS = "2,4,5,6,7,18,20,21"
+DIFF_SUPPORTED_TYPES = "channels,business,personal,managed_groups"
+DIFF_NESTED_LIMIT = "2"
+DIFF_CONVERSATIONS_LIMIT = "20"
+# Captured live from VKAndroidApp/8.205-61462 on the test AVD. Override with
+# VK_USER_AGENT / VK_LANG / VK_DEVICE_ID to match the device that owns the token.
+DEFAULT_USER_AGENT = (
+    "VKAndroidApp/8.205-61462 (Android 15; SDK 35; arm64-v8a; "
+    "Google sdk_gphone64_x86_64; en; 2400x1080)"
+)
+DEFAULT_LANG = "en"
+# Legacy getLongPollServer / a_check v2 fallback.
 LP_VERSION = 2
 LONGPOLL_VERSION = 2
 POLL_WAIT_SEC = 25
@@ -156,6 +174,31 @@ def get_client_id() -> int:
         return int(raw) if raw else DEFAULT_APP_CLIENT_ID
     except ValueError:
         return DEFAULT_APP_CLIENT_ID
+
+
+def get_user_agent() -> str:
+    """Official Android app User-Agent (override: VK_USER_AGENT)."""
+    return _get_setting("VK_USER_AGENT") or DEFAULT_USER_AGENT
+
+
+def get_device_id() -> Optional[str]:
+    """Device id from the official app install (override: VK_DEVICE_ID)."""
+    return _get_setting("VK_DEVICE_ID") or None
+
+
+def get_lang() -> str:
+    """API language matching the device locale (override: VK_LANG)."""
+    return _get_setting("VK_LANG") or DEFAULT_LANG
+
+
+def get_client_agent() -> Optional[str]:
+    """Optional Client-Agent header captured from the official app."""
+    return _get_setting("VK_CLIENT_AGENT") or None
+
+
+def get_external_device_id() -> Optional[str]:
+    """Optional external_device_id for auth.refreshTokens."""
+    return _get_setting("VK_EXTERNAL_DEVICE_ID") or None
 
 
 def persist_app_token(token: str, env_file: Optional[Path] = None) -> bool:

@@ -11,7 +11,7 @@
 |---|---|---|---|---|
 | Веб (основной) | `src/` | Веб-версия `vk.ru/im` в headless Chromium (Playwright) | Playwright + Chromium | Стабильный эталон |
 | Web LongPoll | `longpoll_client/` | Веб-токен (app_id 6287487), `a_check` v3 | aiohttp | Альтернативный лёгкий модуль |
-| Mobile LongPoll | `mobile_longpoll_client/` | Токен официального приложения VK, `a_check` lp_version=2 | только стандартная библиотека Python | Прототип, развёрнут на vps2 отдельным сервисом |
+| Mobile LongPoll | `mobile_longpoll_client/` | Токен официального приложения VK, `messages.getDiff` + `a_check` v21 (fallback v2) | только стандартная библиотека Python | Прототип, развёрнут на vps2 отдельным сервисом |
 
 > **Одновременный запуск нескольких режимов без осознанного решения не рекомендуется:** они шлют пуши об одних и тех же событиях (дубли) и одновременно нагружают сессию аккаунта. Статусы и правила сосуществования — в `SYSTEM_INVARIANTS.md` (п. 9).
 
@@ -58,7 +58,7 @@
 flowchart LR
     VKWeb["VK Web (vk.ru/im)"] <-->|"Headless Chromium (Playwright)"| WebDaemon["src/web_notifier"]
     VKApi["VK API / LongPoll (api.vk.ru)"] <-->|"aiohttp, веб-токен"| LpDaemon["longpoll_client"]
-    VKApi2["VK API / a_check (api.vk.ru)"] <-->|"токен приложения, stdlib"| MobDaemon["mobile_longpoll_client"]
+    VKApi2["VK API: messages.getDiff / a_check v21"] <-->|"токен приложения, stdlib"| MobDaemon["mobile_longpoll_client"]
     WebDaemon --> BarkAPI
     LpDaemon --> BarkAPI
     MobDaemon --> BarkAPI["Bark Server (api.day.app)"]
@@ -149,7 +149,8 @@ python3 src/web_notifier.py
 Лёгкий модуль на токене официального приложения VK (Android), без браузера и эмулятора в рантайме:
 
 - Токен: `VK_APP_TOKEN`/`VK_ACCESS_TOKEN` (env/`.env`) или поле `accessToken` в `account.json` приложения (`VK_ACCOUNT_JSON`). Значение токена нигде не логируется.
-- Цикл: `messages.getLongPollServer` (lp_version=2) → `a_check` (version=2) → события type 4/61/62 → Bark-пуши.
+- Цикл: `messages.getDiff` (LP v21) → `POST a_check` на `server_lp` (`mode=746`, `version=21`) → события type 4/61/62 → Bark-пуши; fallback — `messages.getLongPollServer` + GET `a_check` v2.
+- Запросы приближены к официальному Android 8.205 (61462): `POST`-форма, `v=5.291`, официальный `User-Agent`, `Authorization: Bearer`, `X-VK-Android-Client`, `device_id`/`lang`; опционально `VK_DEVICE_ID`, `VK_LANG`, `VK_USER_AGENT`, `VK_CLIENT_AGENT`, `VK_EXTERNAL_DEVICE_ID` (см. `mobile_longpoll_client/README.md`).
 - Только стандартная библиотека Python.
 - Живьём проверено (декабрь 2026): инициализация, a_check-цикл, текстовое сообщение → Bark-пуш, включая развёрнутый на vps2 сервис `mobile-vk-notifier`; стабильная работа с серверного IP ~3 суток до истечения токена. Срок жизни токена официального приложения — 3 суток (`expiresInSec=259200`); при истечении (VK error 5 `access_token has expired`) демон автоматически обновляет токен через `auth.refreshTokens`, если заданы `VK_EXCHANGE_TOKEN` и `VK_CLIENT_SECRET` (см. `mobile_longpoll_client/README.md`, `BACKLOG.md`, динамика-8).
 

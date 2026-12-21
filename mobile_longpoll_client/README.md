@@ -2,9 +2,35 @@
 
 Лёгкий альтернативный демон рядом с `longpoll_client/`: без браузера и без
 эмулятора в рантайме. Берёт access token официального Android-приложения VK,
-спрашивает `messages.getLongPollServer` и крутит классический `a_check`
-(lp_version=2), события (4/61/62) превращает в Bark-пуши по тем же правилам
-фильтрации, дедупликации и подавления правок, что у вебового клиента.
+запрашивает креды через `messages.getDiff` (LP v21), крутит `a_check` POST-формой
+на `server_lp` (`mode=746`, `version=21`), события (4/61/62) превращает в
+Bark-пуши по тем же правилам фильтрации, дедупликации и подавления правок, что
+у вебового клиента. Если `getDiff` недоступен, остаётся fallback на
+`messages.getLongPollServer` + GET `a_check` v2.
+
+## Приближение к официальному приложению VK 8.205 (61462)
+
+По статике APK и живому перехвату на тестовом аккаунте:
+- методы API вызываются `POST` формой `application/x-www-form-urlencoded`, а не
+  GET-query; `v=5.291`, `https=1`, `lang`, `device_id`, токен — в
+  `Authorization: Bearer` (в query/тело не добавляется);
+- заголовки: официальный `User-Agent` (`VKAndroidApp/8.205-61462 ...`),
+  `X-VK-Android-Client: new`, `Accept: image/webp`; `Client-Agent` передаётся,
+  если он задан в `VK_CLIENT_AGENT`;
+- креды LongPoll — `messages.getDiff` (`lp_version=21`,
+  `supported_events=2,4,5,6,7,18,20,21`, `nested_limit=2`,
+  `conversations_limit=20`, `supported_types=...`), затем `POST`
+  `https://<server_lp>` с формой `act=a_check&key=...&ts=...&wait=25&mode=746&version=21`
+  без `Authorization`;
+- `auth.refreshTokens` — `POST` с `v=5.291`, `lang`, `device_id`,
+  опциональным `external_device_id` (`VK_EXTERNAL_DEVICE_ID`) и без
+  `Authorization`.
+
+Опциональные переменные для совпадения с устройством, на котором получен токен:
+`VK_DEVICE_ID`, `VK_LANG` (по умолчанию `en`), `VK_USER_AGENT`,
+`VK_CLIENT_AGENT`, `VK_EXTERNAL_DEVICE_ID`. Полностью повторить TLS/HTTP
+стек okhttp, `Client-Agent`-подпись и поведение Android-приложения из Python
+нельзя; это лишь снижение отличий в запросах, а не гарантия от заморозки.
 
 ## Откуда токен
 
@@ -61,14 +87,14 @@ Access token живёт 3 суток (`expiresInSec=259200`). Демон сам 
 эмулятора: при `VKAuthError` code 5 (и на старте, если `utils.getServerTime`
 не проходит) вызывается `auth.refreshTokens` с:
 
-- `VK_EXCHANGE_TOKEN` — exchange token из `auth.getExchangeToken` (v=5.199,
-  нужен действующий access token) → `users_exchange_tokens[0].common_token`;
+- `VK_EXCHANGE_TOKEN` — exchange token из `auth.getExchangeToken` (нужен
+  действующий access token) → `users_exchange_tokens[0].common_token`;
 - `VK_CLIENT_SECRET` — `api_secret` Android-приложения VK из манифеста;
 - `VK_CLIENT_ID` — опционально, по умолчанию `2274003`.
 
 `exchange_tokens` передаётся **сырой строкой** (JSON-массив отвергается с
 `Exchange token is invalid`), `scope=all`, `initiator=expired_token`,
-`active_index=0`, `v=5.199`. При успехе новый `VK_APP_TOKEN` обновляется в
+`active_index=0`, `v=5.291`. При успехе новый `VK_APP_TOKEN` обновляется в
 памяти и атомарно пишется в `.env` (права 0600); в лог идут только длина и
 `expires_in`, значения секретов не логируются. Старый access token остаётся
 валидным. Если refresh-креды не заданы или запрос не удался — прежний фолбэк:

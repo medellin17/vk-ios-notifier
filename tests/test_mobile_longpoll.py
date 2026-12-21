@@ -464,7 +464,7 @@ def test_refresh_access_token_sends_raw_exchange_token():
     assert out == {"token": "vk1.new", "expires_in": 259200}
     assert seen["url"].endswith("/method/auth.refreshTokens")
     assert seen["form"]["exchange_tokens"] == "exch-raw"
-    assert seen["form"]["v"] == "5.199"
+    assert seen["form"]["v"] == "5.291"
     assert seen["form"]["initiator"] == "expired_token"
     assert seen["form"]["scope"] == "all"
 
@@ -537,3 +537,169 @@ def test_refresh_muted_skipped_when_toggle_off(tmp_path, monkeypatch):
     # second call within the refresh window uses the cache
     daemon._refresh_muted()
     assert len(calls) == 1
+
+
+def test_official_api_headers_and_common_form(monkeypatch):
+    from mobile_longpoll_client.client import VkMobileApi
+
+    monkeypatch.setenv("VK_DEVICE_ID", "device-49")
+    monkeypatch.setenv("VK_LANG", "en")
+    api = VkMobileApi(token="vk1.fake")
+    headers = api._api_headers(include_auth=True)
+    assert headers["Authorization"] == "Bearer vk1.fake"
+    assert headers["X-VK-Android-Client"] == "new"
+    assert headers["User-Agent"].startswith("VKAndroidApp/8.205-61462")
+    assert "vk-notifier" not in headers["User-Agent"]
+    assert "Authorization" not in api._api_headers(include_auth=False)
+
+    seen = {}
+
+    def fake_post(url, form, timeout):
+        seen["url"] = url
+        seen["form"] = dict(form)
+        return {"response": 123}
+
+    api._post_form_json = fake_post
+    assert api.call("utils.getServerTime") == 123
+    assert seen["url"] == "https://api.vk.ru/method/utils.getServerTime"
+    assert seen["form"]["v"] == "5.291"
+    assert seen["form"]["device_id"] == "device-49"
+    assert seen["form"]["lang"] == "en"
+    assert seen["form"]["https"] == "1"
+    assert "access_token" not in seen["form"]
+
+
+def test_post_form_auth_policy(monkeypatch):
+    from mobile_longpoll_client.client import VkMobileApi
+
+    class FakeResp:
+        def __init__(self, payload):
+            self.payload = payload
+        def read(self):
+            return json.dumps(self.payload).encode("utf-8")
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    seen = []
+
+    class FakeOpener:
+        def open(self, req, timeout):
+            seen.append((req.full_url, {k.lower(): v for k, v in req.header_items()}))
+            return FakeResp({"ok": True})
+
+    api = VkMobileApi(token="vk1.fake")
+    api._opener = FakeOpener()
+    api._post_form_json("https://api.vk.ru/method/messages.getDiff", {"v": "5.291"}, 5)
+    api._post_form_json("https://queuev4.r.vk.com/im0474", {"act": "a_check"}, 5)
+    api._post_form_json("https://api.vk.ru/method/auth.refreshTokens", {"v": "5.291"}, 5)
+    assert seen[0][1].get("authorization") == "Bearer vk1.fake"
+    assert seen[1][1].get("authorization") is None
+    assert seen[2][1].get("authorization") is None
+
+
+def test_get_diff_credentials_parses_credentials(monkeypatch):
+    from mobile_longpoll_client.client import VkMobileApi
+
+    monkeypatch.setenv("VK_DEVICE_ID", "device-49")
+    api = VkMobileApi(token="vk1.fake")
+    seen = {}
+
+    def fake_post(url, form, timeout):
+        seen["url"] = url
+        seen["form"] = dict(form)
+        return {"response": {
+            "lp_server_unavailable": False,
+            "credentials": {"key": "KEY", "server_lp": "api.vk.com/ruim1", "ts": 777},
+        }}
+
+    api._post_form_json = fake_post
+    info = api.get_diff_credentials()
+    assert seen["url"].endswith("/method/messages.getDiff")
+    assert seen["form"]["v"] == "5.291"
+    assert seen["form"]["lp_version"] == "21"
+    assert seen["form"]["supported_events"] == "2,4,5,6,7,18,20,21"
+    assert seen["form"]["device_id"] == "device-49"
+    assert info == {"server": "api.vk.com/ruim1", "key": "KEY", "ts": 777, "transport": "diff"}
+
+
+def test_diff_poll_once_posts_official_form():
+    from mobile_longpoll_client.client import VkMobileApi
+
+    api = VkMobileApi(token="vk1.fake")
+    seen = {}
+
+    def fake_post(url, form, timeout):
+        seen["url"] = url
+        seen["form"] = dict(form)
+        return {"ts": 1, "updates": []}
+
+    api._post_form_json = fake_post
+    out = api.poll_once("api.vk.com/ruim1", "KEY", 777, wait=25, transport="diff")
+    assert out == {"ts": 1, "updates": []}
+    assert seen["url"] == "https://api.vk.com/ruim1"
+    assert seen["form"] == {
+        "act": "a_check", "key": "KEY", "ts": "777", "wait": "25",
+        "mode": "746", "version": "21",
+    }
+
+
+def test_get_long_poll_credentials_falls_back_to_legacy():
+    from mobile_longpoll_client.client import VKError, VkMobileApi
+
+    api = VkMobileApi(token="vk1.fake")
+
+    def fail():
+        raise VKError(0, "diff unavailable")
+
+    api.get_diff_credentials = fail
+    api.get_long_poll_server = lambda: {
+        "server": "api.vk.ru", "key": "KEY", "ts": 1, "transport": "legacy",
+    }
+    info = api.get_long_poll_credentials()
+    assert info["transport"] == "legacy"
+    assert info["server"] == "api.vk.ru"
+
+
+def test_build_diff_poll_params_shape():
+    from mobile_longpoll_client.client import build_diff_poll_params
+
+    assert build_diff_poll_params("KEY", 123, wait=25) == {
+        "act": "a_check", "key": "KEY", "ts": "123", "wait": "25",
+        "mode": "746", "version": "21",
+    }
+
+
+def test_run_loop_backs_off_and_stops_on_persistent_auth_error(monkeypatch):
+    import pytest
+    import mobile_longpoll_client.notifier_daemon as daemon_mod
+    from mobile_longpoll_client.client import VKAuthError
+
+    monkeypatch.setattr(daemon_mod, "AUTH_BACKOFF_BASE_SEC", 5)
+    monkeypatch.setattr(daemon_mod, "AUTH_BACKOFF_MAX_SEC", 60)
+    monkeypatch.setattr(daemon_mod, "AUTH_MAX_CONSECUTIVE_FAILURES", 5)
+    sleeps = []
+    monkeypatch.setattr(daemon_mod.time, "sleep", lambda s: sleeps.append(s))
+    pushes = []
+    monkeypatch.setattr(daemon_mod, "send_bark_push", lambda *a, **k: pushes.append(a))
+
+    class FakeApi:
+        def check_token(self):
+            return True
+
+        def get_long_poll_credentials(self):
+            raise VKAuthError(5, "User authorization failed: access_token has expired.")
+
+    daemon = daemon_mod.MobileLongPollDaemon.__new__(daemon_mod.MobileLongPollDaemon)
+    daemon.bark_key = "bark-key"
+    daemon.is_running = True
+    daemon.api = FakeApi()
+    daemon.skip_muted = False
+    daemon._reload_token = lambda: True
+    daemon._refresh_token_via_exchange = lambda: True
+
+    with pytest.raises(SystemExit):
+        daemon.run_loop()
+    assert sleeps == [5, 10, 20, 40]
+    assert len(pushes) == 1 and "остановлены" in pushes[0][1]
