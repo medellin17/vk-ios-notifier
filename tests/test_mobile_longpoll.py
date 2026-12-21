@@ -620,6 +620,9 @@ def test_get_diff_credentials_parses_credentials(monkeypatch):
     assert seen["form"]["v"] == "5.291"
     assert seen["form"]["lp_version"] == "21"
     assert seen["form"]["supported_events"] == "2,4,5,6,7,18,20,21"
+    assert "extended_filters" in seen["form"] and "credentials" in seen["form"]["extended_filters"]
+    assert "counter_filters" in seen["form"] and "messages" in seen["form"]["counter_filters"]
+    assert seen["form"]["contacts_last_update"].isdigit()
     assert seen["form"]["device_id"] == "device-49"
     assert info == {"server": "api.vk.com/ruim1", "key": "KEY", "ts": 777, "transport": "diff"}
 

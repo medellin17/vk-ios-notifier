@@ -39,6 +39,18 @@ DIFF_EVENTS = "2,4,5,6,7,18,20,21"
 DIFF_SUPPORTED_TYPES = "channels,business,personal,managed_groups"
 DIFF_NESTED_LIMIT = "2"
 DIFF_CONVERSATIONS_LIMIT = "20"
+# getDiff returns response.credentials only when these filters and
+# contacts_last_update are present (verified live 2026-12-22).
+DIFF_EXTENDED_FILTERS = (
+    "counters,folders,folders_with_peers,messages,server_version,"
+    "credentials,server_time,changed_objects"
+)
+DIFF_COUNTER_FILTERS = (
+    "messages,messages_unread_unmuted,messages_archive,"
+    "messages_archive_unread,messages_archive_unread_unmuted,"
+    "messages_archive_mentions_count,message_requests,messages_folders,"
+    "business_notify,business_notify_all"
+)
 # Captured live from VKAndroidApp/8.205-61462 on the test AVD. Override with
 # VK_USER_AGENT / VK_LANG / VK_DEVICE_ID to match the device that owns the token.
 DEFAULT_USER_AGENT = (

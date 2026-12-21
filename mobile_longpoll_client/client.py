@@ -10,13 +10,16 @@ path remains as a fallback. The access token is never logged.
 """
 
 import json
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, Iterable, Optional
 
 from .config import (
     DIFF_CONVERSATIONS_LIMIT,
+    DIFF_COUNTER_FILTERS,
     DIFF_EVENTS,
+    DIFF_EXTENDED_FILTERS,
     DIFF_LP_VERSION,
     DIFF_NESTED_LIMIT,
     DIFF_POLL_MODE,
@@ -257,6 +260,9 @@ class VkMobileApi:
             "conversations_limit": DIFF_CONVERSATIONS_LIMIT,
             "supported_types": DIFF_SUPPORTED_TYPES,
             "more_last_msgs": json.dumps({"max": 30}, separators=(",", ":")),
+            "extended_filters": DIFF_EXTENDED_FILTERS,
+            "counter_filters": DIFF_COUNTER_FILTERS,
+            "contacts_last_update": str(int(time.time())),
         }
         resp = self.call("messages.getDiff", params)
         if not isinstance(resp, dict):
