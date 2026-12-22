@@ -316,9 +316,15 @@ class VkMobileApi:
         wanted = [int(u) for u in user_ids if int(u) not in self._users_cache]
         if wanted:
             try:
+                # Display names only: force Russian regardless of the device
+                # language used for transport-matching API calls (VK_LANG).
                 resp = self.call(
                     "users.get",
-                    {"user_ids": ",".join(str(u) for u in wanted), "fields": "first_name"},
+                    {
+                        "user_ids": ",".join(str(u) for u in wanted),
+                        "fields": "first_name,last_name",
+                        "lang": "ru",
+                    },
                 )
                 for item in resp or []:
                     uid = int(item.get("id", 0))
@@ -339,7 +345,9 @@ class VkMobileApi:
         try:
             # Singular getConversationById fails for app tokens (VK error 3);
             # the plural variant returns items[0].chat_settings.title.
-            resp = self.call("messages.getConversationsById", {"peer_ids": str(peer_id)})
+            resp = self.call(
+                "messages.getConversationsById", {"peer_ids": str(peer_id), "lang": "ru"}
+            )
             items = resp.get("items") if isinstance(resp, dict) else None
             if items:
                 chat_title = (items[0].get("chat_settings") or {}).get("title") or ""

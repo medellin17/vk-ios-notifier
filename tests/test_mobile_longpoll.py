@@ -161,10 +161,28 @@ def test_resolve_chat_title_plural_shape_and_cache():
     api.call = fake_call  # instance-level monkeypatch, no network
     assert api.resolve_conversation_title(2000000007) == "Тестовая беседа"
     assert calls[0][0] == "messages.getConversationsById"
-    assert calls[0][1] == {"peer_ids": "2000000007"}
+    assert calls[0][1] == {"peer_ids": "2000000007", "lang": "ru"}
     # second resolve hits the cache, no new API call
     assert api.resolve_conversation_title(2000000007) == "Тестовая беседа"
     assert len(calls) == 1
+
+
+def test_resolve_users_requests_russian_names():
+    from mobile_longpoll_client.client import VkMobileApi
+
+    api = VkMobileApi(token="vk1.fake")
+    seen = {}
+
+    def fake_call(method, params=None, timeout=None):
+        seen["method"] = method
+        seen["params"] = dict(params or {})
+        return [{"id": 447977046, "first_name": "Ульяна", "last_name": "Иванова"}]
+
+    api.call = fake_call
+    assert api.resolve_users([447977046]) == {447977046: "Ульяна Иванова"}
+    assert seen["method"] == "users.get"
+    assert seen["params"]["lang"] == "ru"
+    assert "last_name" in seen["params"]["fields"]
 
 
 def test_resolve_chat_title_failure_not_cached():
