@@ -351,18 +351,22 @@ class VkMobileApi:
         return title  # fallback intentionally not cached: retry on next message
 
     def incoming_read_watermark(self, peer_id: int) -> Optional[int]:
-        """Global id of the last incoming message already read in this peer.
+        """Conversation message id of the last incoming message already read.
 
-        ``in_read`` from ``messages.getConversationsById`` is the global
-        message id up to which incoming messages are read: an event with
-        ``message_id <= in_read`` was already read elsewhere. Returns None
-        when unknown (API error / missing field) — callers fail open.
+        ``in_read_cmid`` from ``messages.getConversationsById`` matches the
+        event message id (LP v21 ``10004`` / conversation message id): an
+        event with ``message_id <= in_read_cmid`` was already read elsewhere.
+        ``in_read`` is a different global id space and must not be compared
+        with event ids. Returns None when unknown (API error / missing field)
+        — callers fail open.
         """
         try:
             resp = self.call("messages.getConversationsById", {"peer_ids": str(peer_id)})
             items = resp.get("items") if isinstance(resp, dict) else None
             if items:
-                value = items[0].get("in_read")
+                value = items[0].get("in_read_cmid")
+                if value is None:
+                    value = items[0].get("in_read")
                 return int(value) if value is not None else None
         except Exception:
             return None

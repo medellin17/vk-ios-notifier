@@ -190,6 +190,10 @@ def test_incoming_read_watermark_parsing_and_failopen():
     from mobile_longpoll_client.client import VKError, VkMobileApi
 
     api = VkMobileApi(token="vk1.fake")
+    api.call = lambda method, params=None, timeout=None: {
+        "items": [{"in_read": 817850, "in_read_cmid": 37138}]
+    }
+    assert api.incoming_read_watermark(555) == 37138
     api.call = lambda method, params=None, timeout=None: {"items": [{"in_read": 815424}]}
     assert api.incoming_read_watermark(555) == 815424
 
