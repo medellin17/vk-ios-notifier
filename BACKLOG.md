@@ -33,6 +33,7 @@ Android-клиента VK — только исследование на сво�
 
 ## Сделано
 
+- [x] 2026-12-22 Фикс LP v21: новые входящие в `messages.getDiff`/`a_check v21` приходят как событие `10004`, а не legacy `4`; добавлен разбор `10004` в `parsing.py`/`notifier_daemon.py` (peer `[4]`, ts `[5]`, text `[6]`, extra `[7]`, attachments `[8]`). Добавлен явный Bark-алерт о заморозке аккаунта: `error 18`/banned/deactivated — сразу, устойчивый `error 5` после refresh — после 3 попыток; сервис останавливается. Тесты mobile 42/42. Развёрнуто на vps2.
 - 2026-12-14 Проект заведён локально (`/mnt/disk-e/vibecoding/Projects/vk-ios-notifier`), начата статическая фаза.
 - 2026-12-14 Фаза 0 (статика-1 + rea по трём либам) — см. `.context/vk-android-static-report.md`.
 - [x] 2026-12-21 Повторный разбор Android 8.205 (61462): формат официальных запросов (`POST`/форма, `v=5.291`, `device_id`, `lang`, `User-Agent: VKAndroidApp/...`, `X-VK-Android-Client: new`, `Authorization: Bearer`) и ключевое отличие LongPoll — `messages.getDiff` (`lp_version=21`) → `a_check` `POST` с `mode=746`, `version=21` вместо `getLongPollServer`/`mode=2`/`version=2`. Отчёт: `.context/vk-android-re-report-2026-12-22.md`.

@@ -51,10 +51,32 @@ MUTE_REFRESH_SEC = 600  # re-read muted chats every 10 min (only with VK_SKIP_MU
 # but returns a token VK still rejects). Stop and alert instead of tight-looping.
 AUTH_BACKOFF_BASE_SEC = 5
 AUTH_BACKOFF_MAX_SEC = 300
-AUTH_MAX_CONSECUTIVE_FAILURES = 8
+AUTH_MAX_CONSECUTIVE_FAILURES = 3
 
 logger = logging.getLogger("vk_mobile_longpoll.daemon")
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
+
+_FREEZE_HINTS = (
+    "banned",
+    "deactivated",
+    "user is blocked",
+    "user was blocked",
+    "account is blocked",
+    "account was blocked",
+    "profile is blocked",
+    "frozen",
+    "заморож",
+    "user is deleted",
+    "user was deleted",
+)
+
+
+def is_account_freeze_error(code, msg: str) -> bool:
+    """VK error 18 or an explicit banned/deactivated/frozen message."""
+    if int(code or 0) == 18:
+        return True
+    low = str(msg or "").lower()
+    return any(hint in low for hint in _FREEZE_HINTS)
 
 
 def _bark_base_url() -> str:
@@ -161,6 +183,15 @@ class MobileLongPollDaemon:
                 exchange_token, get_client_id(), client_secret
             )
         except VKError as e:
+            if is_account_freeze_error(e.code, e.msg):
+                text = (
+                    f"VK отклонил обновление токена (ошибка {e.code}: "
+                    f"{e.msg[:160]}). Похоже, аккаунт заморожен или заблокирован. "
+                    "Уведомления остановлены: разблокируйте страницу VK и войдите заново."
+                )
+                logger.error(text)
+                send_bark_push(self.bark_key, "VK: аккаунт заморожен", text)
+                raise SystemExit(1)
             logger.warning(
                 "auth.refreshTokens ошибка VK %s: %s", e.code, e.msg[:160]
             )
@@ -328,7 +359,7 @@ class MobileLongPollDaemon:
             if not isinstance(update, list) or not update:
                 continue
             code = int(update[0])
-            if code == 4:
+            if code in (4, 10004):
                 event = parse_message_update(update)
                 if event:
                     self.handle_message(event)
@@ -422,6 +453,15 @@ class MobileLongPollDaemon:
                     time.sleep(1)
             except VKAuthError as e:
                 server_info = None
+                if is_account_freeze_error(e.code, e.msg):
+                    text = (
+                        f"VK отклонил токен (ошибка {e.code}: {e.msg[:160]}). "
+                        "Похоже, аккаунт заморожен или заблокирован. "
+                        "Уведомления остановлены: разблокируйте страницу VK и войдите заново."
+                    )
+                    logger.error(text)
+                    send_bark_push(self.bark_key, "VK: аккаунт заморожен", text)
+                    raise SystemExit(1)
                 auth_failures += 1
                 logger.warning(
                     "Токен отклонён (%s), попытка %d/%d.",
@@ -433,11 +473,12 @@ class MobileLongPollDaemon:
                     self._reload_token()
                 if auth_failures >= AUTH_MAX_CONSECUTIVE_FAILURES:
                     msg = (
-                        f"VK отклоняет токен {auth_failures} раз подряд — сервис "
-                        "остановлен (нужна разморозка аккаунта или новый токен)."
+                        f"VK отклоняет токен {auth_failures} раз подряд даже после "
+                        "обновления — похоже на заморозку аккаунта. Уведомления "
+                        "остановлены: разблокируйте страницу VK и войдите заново."
                     )
                     logger.error(msg)
-                    send_bark_push(self.bark_key, "VK: уведомления остановлены", msg)
+                    send_bark_push(self.bark_key, "VK: аккаунт заморожен", msg)
                     raise SystemExit(1)
                 delay = min(
                     AUTH_BACKOFF_MAX_SEC,

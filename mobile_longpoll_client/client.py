@@ -227,7 +227,7 @@ class VkMobileApi:
             err = data["error"]
             code = int(err.get("error_code", 0))
             msg = str(err.get("error_msg", ""))
-            if code == 5:
+            if code in (5, 18):
                 raise VKAuthError(code, msg)
             raise VKError(code, msg)
         return data.get("response") if isinstance(data, dict) else data

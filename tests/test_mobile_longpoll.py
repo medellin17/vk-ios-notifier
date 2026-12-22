@@ -38,6 +38,26 @@ def test_parse_message_rejects_other_codes():
     assert parse_message_update("nope") is None
 
 
+def test_parse_message_lp21_10004_incoming():
+    # [10004, msg_id, flags, aux, peer_id, ts, text, extra, attach, ...]
+    upd = [10004, 37127, 0, 7, 447977046, 1797926520, "привет", {"from": 447977046}, {"attach1_type": "photo"}, 0, 0, 0]
+    ev = parse_message_update(upd)
+    assert ev is not None
+    assert ev["message_id"] == 37127
+    assert ev["peer_id"] == 447977046
+    assert ev["timestamp"] == 1797926520
+    assert ev["text"] == "привет"
+    assert ev["extra_data"] == {"from": 447977046}
+    assert ev["attachments"] == {"attach1_type": "photo"}
+    assert ev["is_outbox"] is False
+
+
+def test_parse_message_lp21_outbox_flag():
+    upd = [10004, 37128, 2, 7, 447977046, 1797927000, "ответ", {}, {}, 0, 0, 0]
+    ev = parse_message_update(upd)
+    assert ev is not None and ev["is_outbox"] is True
+
+
 def test_parse_typing_private_and_chat():
     assert parse_typing_update([61, 42, 0]) == {"peer_id": 42, "user_id": 42, "is_chat": False}
     chat = parse_typing_update([62, 42, 7])
@@ -705,4 +725,36 @@ def test_run_loop_backs_off_and_stops_on_persistent_auth_error(monkeypatch):
     with pytest.raises(SystemExit):
         daemon.run_loop()
     assert sleeps == [5, 10, 20, 40]
-    assert len(pushes) == 1 and "остановлены" in pushes[0][1]
+    assert len(pushes) == 1
+    assert pushes[0][1] == "VK: аккаунт заморожен"
+    assert "остановлены" in pushes[0][2]
+
+
+def test_run_loop_alerts_immediately_on_account_block(monkeypatch):
+    import pytest
+    import mobile_longpoll_client.notifier_daemon as daemon_mod
+    from mobile_longpoll_client.client import VKAuthError
+
+    pushes = []
+    monkeypatch.setattr(daemon_mod, "send_bark_push", lambda *a, **k: pushes.append(a))
+
+    class FakeApi:
+        def check_token(self):
+            return True
+
+        def get_long_poll_credentials(self):
+            raise VKAuthError(18, "User was deleted or banned")
+
+    daemon = daemon_mod.MobileLongPollDaemon.__new__(daemon_mod.MobileLongPollDaemon)
+    daemon.bark_key = "bark-key"
+    daemon.is_running = True
+    daemon.api = FakeApi()
+    daemon.skip_muted = False
+    daemon._reload_token = lambda: True
+    daemon._refresh_token_via_exchange = lambda: True
+
+    with pytest.raises(SystemExit):
+        daemon.run_loop()
+    assert len(pushes) == 1
+    assert pushes[0][1] == "VK: аккаунт заморожен"
+    assert "заморожен" in pushes[0][2]

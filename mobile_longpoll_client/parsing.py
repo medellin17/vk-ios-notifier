@@ -1,9 +1,12 @@
-"""Parsing helpers for mobile (v2) longpoll updates.
+"""Parsing helpers for mobile longpoll updates (LP v2 and LP v21).
 
-Update shapes (classic VK LongPoll, lp_version=2):
-- ``[4, msg_id, flags, peer_id, timestamp, text, extra_data, attachments]`` — new message
-- ``[61, user_id, flags]`` — typing in a private chat
-- ``[62, user_id, chat_id]`` — typing in a group chat (63/64 are emoji variants)
+Update shapes:
+- LP v2 (classic): ``[4, msg_id, flags, peer_id, timestamp, text, extra_data, attachments]``
+  — new message; ``[61/63, user_id, ...]`` / ``[62/64, user_id, chat_id]`` — typing.
+- LP v21 (official getDiff/a_check): ``[10004, msg_id, flags, peer_id?, timestamp,
+  text, extra_data, attachments, ...]`` — new message. Layout confirmed by the
+  official 8.205 parser (``com.vk.im.engine.internal.api_parsers.a``): peer at [4],
+  timestamp seconds at [5], text at [6], extra JSON at [7], attachments JSON at [8].
 """
 
 import html
@@ -19,21 +22,40 @@ except Exception:  # pragma: no cover
 
 
 def parse_message_update(update: list) -> Optional[Dict[str, Any]]:
-    if not isinstance(update, list) or len(update) < 6 or update[0] != 4:
+    if not isinstance(update, list) or len(update) < 6:
         return None
-    extra_data = update[6] if len(update) > 6 and isinstance(update[6], dict) else {}
-    attachments = update[7] if len(update) > 7 and isinstance(update[7], (dict, list)) else {}
-    flags = int(update[2])
-    return {
-        "message_id": int(update[1]),
-        "flags": flags,
-        "is_outbox": bool(flags & 2),  # FLAGS_OUTBOX
-        "peer_id": int(update[3]),
-        "timestamp": int(update[4]),
-        "text": str(update[5] or ""),
-        "extra_data": extra_data,
-        "attachments": attachments,
-    }
+    code = update[0]
+    if code == 4:
+        extra_data = update[6] if len(update) > 6 and isinstance(update[6], dict) else {}
+        attachments = update[7] if len(update) > 7 and isinstance(update[7], (dict, list)) else {}
+        flags = int(update[2])
+        return {
+            "message_id": int(update[1]),
+            "flags": flags,
+            "is_outbox": bool(flags & 2),  # FLAGS_OUTBOX
+            "peer_id": int(update[3]),
+            "timestamp": int(update[4]),
+            "text": str(update[5] or ""),
+            "extra_data": extra_data,
+            "attachments": attachments,
+        }
+    if code == 10004 and len(update) >= 7:
+        # LP v21 (messages.getDiff / a_check v21): [10004, msg_id, flags,
+        # <aux>, peer_id, ts, text, extra_data, attachments, ...]
+        extra_data = update[7] if len(update) > 7 and isinstance(update[7], dict) else {}
+        attachments = update[8] if len(update) > 8 and isinstance(update[8], (dict, list)) else {}
+        flags = int(update[2])
+        return {
+            "message_id": int(update[1]),
+            "flags": flags,
+            "is_outbox": bool(flags & 2),  # FLAGS_OUTBOX
+            "peer_id": int(update[4]),
+            "timestamp": int(update[5]),
+            "text": str(update[6] or ""),
+            "extra_data": extra_data,
+            "attachments": attachments,
+        }
+    return None
 
 
 def parse_typing_update(update: list) -> Optional[Dict[str, Any]]:
