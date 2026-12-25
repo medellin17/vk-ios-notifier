@@ -227,7 +227,8 @@ class VkMobileApi:
             err = data["error"]
             code = int(err.get("error_code", 0))
             msg = str(err.get("error_msg", ""))
-            if code in (5, 18):
+            if code in (5, 18, 1117):
+                # 5: authorization failed / expired; 18: blocked; 1117: access token expired.
                 raise VKAuthError(code, msg)
             raise VKError(code, msg)
         return data.get("response") if isinstance(data, dict) else data

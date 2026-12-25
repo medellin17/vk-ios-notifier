@@ -467,7 +467,7 @@ class MobileLongPollDaemon:
                     "Токен отклонён (%s), попытка %d/%d.",
                     e.code, auth_failures, AUTH_MAX_CONSECUTIVE_FAILURES,
                 )
-                refreshed = e.code == 5 and self._refresh_token_via_exchange()
+                refreshed = e.code in (5, 1117) and self._refresh_token_via_exchange()
                 if not refreshed:
                     logger.warning("Перечитываю токен из источника...")
                     self._reload_token()
@@ -488,6 +488,13 @@ class MobileLongPollDaemon:
                 time.sleep(delay)
             except KeyboardInterrupt:
                 raise
+            except VKError as e:
+                logger.error(
+                    "VKError в цикле LongPoll: code=%s msg=%s. Переподключение через 5 сек...",
+                    e.code, (e.msg or "")[:160],
+                )
+                server_info = None
+                time.sleep(5)
             except Exception as e:
                 logger.error("Исключение в цикле LongPoll: %s. Переподключение через 5 сек...", type(e).__name__)
                 server_info = None

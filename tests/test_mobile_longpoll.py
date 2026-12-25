@@ -511,6 +511,19 @@ def test_refresh_access_token_sends_raw_exchange_token():
     assert seen["form"]["scope"] == "all"
 
 
+def test_call_treats_expired_token_1117_as_auth_error():
+    import pytest
+    from mobile_longpoll_client.client import VKAuthError, VkMobileApi
+
+    api = VkMobileApi(token="vk1.old")
+    api._post_form_json = lambda *a: {
+        "error": {"error_code": 1117, "error_msg": "Access token has expired"}
+    }
+    with pytest.raises(VKAuthError) as exc:
+        api.call("utils.getServerTime")
+    assert exc.value.code == 1117
+
+
 def test_refresh_access_token_raises_vk_error():
     import pytest
     from mobile_longpoll_client.client import VKError, VkMobileApi
